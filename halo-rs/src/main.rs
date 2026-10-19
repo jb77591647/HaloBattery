@@ -8,13 +8,16 @@
 
 #![windows_subsystem = "windows"]
 
+mod autostart;
 mod bt;
 mod devices;
 mod hid;
+mod jbl;
 mod logitech;
 mod provider;
 mod pulsar;
 mod razer;
+mod trayicon;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -42,7 +45,7 @@ use provider::Provider;
 slint::include_modules!();
 
 const POLL: Duration = Duration::from_millis(2000);
-const VERSION: &str = "0.3.0";
+const VERSION: &str = "0.4.0";
 
 /// Every vendor protocol the app knows, in poll order. Adding one is a line
 /// here plus a module - nothing else in the app has to change.
@@ -52,6 +55,7 @@ fn all_providers() -> Vec<Box<dyn Provider>> {
         Box::new(logitech::Logitech::default()),
         Box::new(pulsar::Pulsar::default()),
         Box::new(razer::Razer::default()),
+        Box::new(jbl::Jbl::default()),
     ]
 }
 
@@ -81,6 +85,10 @@ fn main() {
         bench();
         return;
     }
+    if args.iter().any(|a| a == "--icon-dump") {
+        icon_dump();
+        return;
+    }
     let preview = args.iter().any(|a| a == "--preview");
     if let Err(e) = run(preview) {
         eprintln!("HaloBattery: {e}");
@@ -97,6 +105,22 @@ fn about_only() {
     });
     std::mem::forget(timer);
     slint::run_event_loop().ok();
+}
+
+/// Render a few tray icon states to raw RGBA files, for eyeballing via PNG.
+fn icon_dump() {
+    std::fs::create_dir_all("preview").ok();
+    for (name, level, charging) in [
+        ("none", None, false),
+        ("70", Some(70u8), false),
+        ("40", Some(40u8), false),
+        ("15", Some(15u8), false),
+        ("chg", Some(90u8), true),
+    ] {
+        std::fs::write(format!("preview/tray-{name}.raw"), trayicon::render(level, charging))
+            .expect("write");
+        println!("preview/tray-{name}.raw");
+    }
 }
 
 /// Process start to a live tray icon and a laid-out flyout.
@@ -243,10 +267,12 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
         let devices_now = devices_now.clone();
         let wake = wake.clone();
         let weak = flyout.as_weak();
+        let tray_weak = tray.as_weak();
         std::thread::spawn(move || {
             let mut providers = all_providers();
             let mut last: Vec<Device> = Vec::new();
             let mut last_count = 0usize;
+            let mut last_icon: Option<(u8, bool)> = None;
             loop {
                 let mut list: Vec<Device> = Vec::new();
                 for p in providers.iter_mut() {
@@ -271,6 +297,33 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
                     // flyout can reach past the screen edge where it was placed.
                     let grew = count != last_count;
                     last_count = count;
+
+                    // The tray glyph follows the most critical online device:
+                    // the lowest level among the ones that are not charging;
+                    // when everything online is charging, the lowest of those.
+                    let icon = {
+                        let online: Vec<&Device> = list.iter().filter(|d| d.online).collect();
+                        let active: Option<u8> = {
+                            let plain: Vec<u8> =
+                                online.iter().filter(|d| !d.charging).map(|d| d.level).collect();
+                            if plain.is_empty() {
+                                online.iter().map(|d| d.level).min()
+                            } else {
+                                plain.iter().copied().min()
+                            }
+                        };
+                        active.map(|l| (l, online.iter().all(|d| d.charging) && !online.is_empty()))
+                    };
+                    if icon != last_icon {
+                        last_icon = icon;
+                        let tray_weak = tray_weak.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(tray) = tray_weak.upgrade() {
+                                tray.set_tray_icon(trayicon::draw(icon.map(|(l, _)| l), icon.map_or(false, |(_, c)| c)));
+                            }
+                        });
+                    }
+
                     let weak = weak.clone();
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(ui) = weak.upgrade() {
@@ -344,6 +397,34 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
     tray.on_quit(|| {
         slint::quit_event_loop().ok();
     });
+
+    // ---- 开机自启（HKCU Run，per-user，无需提权）
+    tray.set_autostart_title(
+        if autostart::enabled() {
+            "开机自启：开"
+        } else {
+            "开机自启：关"
+        }
+        .into(),
+    );
+    {
+        let tray_weak = tray.as_weak();
+        tray.on_toggle_autostart(move || {
+            let on = !autostart::enabled();
+            let title = if autostart::set(on) {
+                if on {
+                    "开机自启：开"
+                } else {
+                    "开机自启：关"
+                }
+            } else {
+                "开机自启：设置失败"
+            };
+            if let Some(tray) = tray_weak.upgrade() {
+                tray.set_autostart_title(title.into());
+            }
+        });
+    }
 
     // ---- flyout callbacks
     {

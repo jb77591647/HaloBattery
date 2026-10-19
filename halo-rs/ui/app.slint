@@ -331,7 +331,12 @@ export component About inherits Window {
 }
 
 export component Tray inherits SystemTrayIcon {
-    icon: @image-url("../assets/tray.png");
+    // Replaced from Rust whenever the battery state changes; starts as the
+    // static icon so a window with no devices still shows something.
+    in-out property <image> tray-icon: @image-url("../assets/tray.png");
+    in property <string> autostart-title: "开机自启：关";
+
+    icon: root.tray-icon;
     tooltip: "HaloBattery";
     title: "HaloBattery";
 
@@ -348,6 +353,11 @@ export component Tray inherits SystemTrayIcon {
         }
         MenuSeparator { }
         MenuItem {
+            title: root.autostart-title;
+            activated => { root.toggle-autostart(); }
+        }
+        MenuSeparator { }
+        MenuItem {
             title: "关于";
             activated => { root.open-about(); }
         }
@@ -360,6 +370,7 @@ export component Tray inherits SystemTrayIcon {
 
     callback toggle();
     callback refresh();
+    callback toggle-autostart();
     callback open-about();
     callback quit();
 }
