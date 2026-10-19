@@ -8,6 +8,7 @@
 
 #![windows_subsystem = "windows"]
 
+mod am_infinity;
 mod asus;
 mod autostart;
 mod bt;
@@ -22,6 +23,7 @@ mod jm;
 mod keychron;
 mod lamzu;
 mod logitech;
+mod mchose;
 mod nintendo;
 mod playstation;
 mod provider;
@@ -59,7 +61,7 @@ use provider::Provider;
 slint::include_modules!();
 
 const POLL: Duration = Duration::from_millis(2000);
-const VERSION: &str = "0.10.0";
+const VERSION: &str = "0.11.0";
 
 /// Every vendor protocol the app knows, in poll order. Adding one is a line
 /// here plus a module - nothing else in the app has to change.
@@ -80,6 +82,8 @@ fn all_providers() -> Vec<Box<dyn Provider>> {
         Box::new(wlmouse::WLmouse::default()),
         Box::new(gwolves::GWolves::default()),
         Box::new(lamzu::Lamzu::default()),
+        Box::new(mchose::Mchose::default()),
+        Box::new(am_infinity::AmInfinity::default()),
         Box::new(jbl::Jbl::default()),
         Box::new(steelseries::SteelSeries::default()),
     ]

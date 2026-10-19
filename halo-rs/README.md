@@ -42,6 +42,14 @@ Python 版仍在仓库根目录，未改动，可继续使用。
   - **WLmouse**（Beast X / Max / Mini Pro）：feature 请求 + 心跳输入报告回落；静默接收器每 5 轮才全量搜索一次（上游 #62）
   - **G-Wolves**：共享 8K 接收器 3854 + 各型号独立接收器/线缆（约 40 个 PID），新协议与 getOldBattery 双交换；用 `FeatureReportByteLength=65` 选集合
   - **LAMZU Maya X**：dongle 001E / 线缆 001C，接口 2 的 0xFFFF 集合，线缆优先
+- **MCHOSE**（三套协议，一个 provider）：
+  - 0x5253 / 0x3837 家族（M7 Ultra 等，RealTek）：0xFF01 集合上**全反相** feature 帧（0x11 短报 / 0x12 长报双通道），
+    每次读都重发请求（只读不问只会拿回请求本身）；接收器只在鼠标醒着时答真值，静默 = 保留灰显
+  - **G7**（YJX-CHIP 0xA8A5:2255）：65 字节输出报告 → AA 30 输入报告（byte 8 电量 / byte 9 充电，#8 实测帧），
+    非 G7 的 0xA8A5 设备一概不碰
+  - **A5 Pro Max 一代**（0x2023，F013/F015/F019）：route 2 / 0x83 feature 交换，写一次 + 中途重发一次读八次（#149 实机确认）
+- **AM Infinity 8K**（3151:5007）：basetta 要先收厂商 ~1 Hz 状态轮询才把电量镜像进状态报告——
+  F7 空载轮询 → 30 ms → 读 0x05 状态报告（65/67 两种长度都试）；电量为 0 视作链路未就绪而非 0%
 - 每行设备悬停出「改名」，改名持久化到 `%APPDATA%\HaloBattery\store.txt`
 - 电量历史同文件落盘：只记变化，每设备保留最近 120 点；有历史变化的行在电量条右侧
   画**迷你历史曲线**（最近 16 点降采样，红/琥珀/蓝按电量着色）
@@ -88,6 +96,8 @@ src/jm.rs          JM 固件家族共享交换：0x83 feature 请求、a1 回复
 src/wlmouse.rs     WLmouse Beast 系：feature 请求 + 心跳回落，静默退避
 src/gwolves.rs     G-Wolves：共享 8K 接收器 + 各型号双协议，feature 长度选集合
 src/lamzu.rs       LAMZU Maya X：dongle/线缆，接口 2 的 0xFFFF 集合
+src/mchose.rs      MCHOSE：0x5253/0x3837 反相帧家族 + G7 YJX-CHIP + A5 Pro Max 三套协议
+src/am_infinity.rs AM Infinity 8K：F7 状态轮询唤醒 basetta 镜像，0x05 报告读电量
 src/steelseries.rs SteelSeries：Nova/GameBuds b0 交换、Rival/Aerox 鼠标、老 Arctis 经典交换
 src/jbl.rs        JBL Quantum 910：常驻读线程收耳机主动上报（无请求帧）
 src/store.rs      重命名 + 电量历史持久化（%APPDATA%\HaloBattery\store.txt，纯文本）
@@ -121,7 +131,7 @@ tools/shot.py     PrintWindow 抓窗口成 PNG（脚本本身要先声明 DPI �
 刚显示时返回 1.0。任一取值偏小，夹取就会放行一个越界的 y，窗口下半截落到屏幕外
 ——DWM 不绘制屏幕外部分，看起来就是「界面被截断」。
 
-## 与 Python 版的差异（v0.10 范围）
+## 与 Python 版的差异（v0.11 范围）
 
 已移植：蓝牙、**Logitech HID++ 2.0 + 1.0**、**Razer feature report 协议**
 （鼠标 / 键盘 / HyperSpeed 接收器；BlackShark V2 Pro 2020 走专属线缆协议、
@@ -145,7 +155,10 @@ WinRT，替代 Python 版的 PowerShell 子进程方案，无子进程开销；�
 WGI 配对规则、线缆保留上次无线读数等上游细节保留）、**JM 固件家族三连**
 （WLmouse Beast 系——feature 请求 + 心跳回落 + 静默退避；G-Wolves——共享
 8K 接收器与约 40 个型号 PID、新旧双交换、feature 长度选集合；LAMZU Maya X——
-dongle/线缆），
+dongle/线缆）、**MCHOSE**（0x5253/0x3837 反相帧家族——双报告 id 通道、每读重问、
+静默灰显；G7 YJX-CHIP——输出报告 + AA 30 输入报告；A5 Pro Max 一代——
+route 2 / 0x83 交换）、**AM Infinity 8K**（F7 状态轮询 + 0x05 报告，链路未就绪
+不算 0%），
 Pulsar 系鼠标、多设备同框、休眠灰显、粗档位显示、失焦隐藏、单实例、
 **托盘图标随电量变化**（软件绘制电量条，取在线设备里的最低非充电电量，
 全在充电时取最低充电电量，无设备时灰色）、**开机自启**（托盘菜单开关，HKCU Run）、
@@ -157,9 +170,9 @@ Razer 移植保留了 Python 版踩坑换来的两个细节：RGB 软件（Synap
 键盘只在特定接口上应答，工作 (接口, 事务 id) 对缓存、拒绝 feature report
 的接口冷处理 5 分钟。
 
-**尚未移植**：Steam Deck、NZXT、MCHOSE、AM Infinity、Audeze、Astro、
-HyperX Cloud III 系、SteelSeries Elite、Logitech Centurion、BlackShark 2020 /
-Barracuda 子协议等其余约 14 个厂商/子协议，见 `providers/__init__.py` 的清单。
+**尚未移植**：Steam Deck、NZXT、Audeze、Astro、HyperX Cloud III 系、
+SteelSeries Elite、Logitech Centurion、BlackShark 2020 / Barracuda 子协议
+等其余约 12 个厂商/子协议，见 `providers/__init__.py` 的清单。
 
 其它暂缺：设置界面。
 
