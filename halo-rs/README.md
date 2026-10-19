@@ -44,6 +44,7 @@ src/provider.rs   Provider trait：一个厂商协议要实现的全部（poll +
 src/devices.rs    设备模型（kind / source / stale / approx）与「两次轮询是否相同」的比较
 src/bt.rs         蓝牙：SetupAPI 枚举 BTHENUM + BTHLE，按 MAC 合并，音频服务判耳机
 src/logitech.rs   Logitech HID++ 2.0 + 1.0 寄存器回落，接收器多槽位
+src/razer.rs      Razer 90 字节 feature report：忙等/外占重试、接口探测缓存
 src/hid.rs        HID 枚举与重叠 IO 读写（带真实超时，路径里直接解析 vid/pid）
 src/pulsar.rs     Pulsar 协议：17 字节帧、0x55 校验、静默退避
 src/main.rs       托盘、浮窗定位、DWM 圆角、失焦隐藏、轮询线程
@@ -72,12 +73,19 @@ tools/shot.py     PrintWindow 抓窗口成 PNG（脚本本身要先声明 DPI �
 刚显示时返回 1.0。任一取值偏小，夹取就会放行一个越界的 y，窗口下半截落到屏幕外
 ——DWM 不绘制屏幕外部分，看起来就是「界面被截断」。
 
-## 与 Python 版的差异（v0.2 范围）
+## 与 Python 版的差异（v0.3 范围）
 
-已移植：蓝牙、**Logitech HID++ 2.0 + 1.0**、Pulsar 系鼠标、多设备同框、休眠灰显、
-粗档位显示、失焦隐藏、单实例。
+已移植：蓝牙、**Logitech HID++ 2.0 + 1.0**、**Razer feature report 协议**
+（鼠标 / 键盘 / HyperSpeed 接收器；BlackShark V2 Pro 2020 走专属线缆协议、
+Barracuda Pro 接收器走 PA 协议，这两个子协议未移植，对应 PID 跳过）、
+Pulsar 系鼠标、多设备同框、休眠灰显、粗档位显示、失焦隐藏、单实例。
 
-**尚未移植**：其余 28 个厂商协议（Razer、SteelSeries、JBL、Corsair、HyperX、Asus、
+Razer 移植保留了 Python 版踩坑换来的两个细节：RGB 软件（Synapse/Chroma）
+与电量读取共用集合时，「成功状态 + 类别不匹配」的外占包要继续读并重发；
+键盘只在特定接口上应答，工作 (接口, 事务 id) 对缓存、拒绝 feature report
+的接口冷处理 5 分钟。
+
+**尚未移植**：其余 27 个厂商协议（SteelSeries、JBL、Corsair、HyperX、Asus、
 Xbox / PlayStation / Switch 手柄等，见 `providers/__init__.py` 的清单）。
 
 其它暂缺：设置界面、开机自启、电量历史、重命名设备、托盘图标随电量变化。

@@ -14,6 +14,7 @@ mod hid;
 mod logitech;
 mod provider;
 mod pulsar;
+mod razer;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -41,7 +42,7 @@ use provider::Provider;
 slint::include_modules!();
 
 const POLL: Duration = Duration::from_millis(2000);
-const VERSION: &str = "0.2.0";
+const VERSION: &str = "0.3.0";
 
 /// Every vendor protocol the app knows, in poll order. Adding one is a line
 /// here plus a module - nothing else in the app has to change.
@@ -50,6 +51,7 @@ fn all_providers() -> Vec<Box<dyn Provider>> {
         Box::new(bt::Bluetooth::default()),
         Box::new(logitech::Logitech::default()),
         Box::new(pulsar::Pulsar::default()),
+        Box::new(razer::Razer::default()),
     ]
 }
 

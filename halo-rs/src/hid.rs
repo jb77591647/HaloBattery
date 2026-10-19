@@ -29,6 +29,10 @@ pub struct Collection {
     pub output_len: u16,
     /// `HidD_GetProductString`: "USB Receiver", "G Pro Wireless", ...
     pub product: String,
+    /// `HidD_GetSerialNumberString`; empty when the device has none. Razer
+    /// groups its collections by it, and Synapse's re-parented virtual
+    /// children are exactly the ones without one.
+    pub serial: String,
 }
 
 impl Collection {
@@ -82,7 +86,7 @@ fn parse_path(path: &str) -> (Option<u16>, Option<u16>, i32) {
     (vid, pid, mi)
 }
 
-fn hid_caps(path: &str, want_product: bool) -> Option<(u16, u16, u16, u16, String)> {
+fn hid_caps(path: &str, want_product: bool) -> Option<(u16, u16, u16, u16, String, String)> {
     unsafe {
         let w = wide(path);
         let handle = CreateFileW(
@@ -96,36 +100,40 @@ fn hid_caps(path: &str, want_product: bool) -> Option<(u16, u16, u16, u16, Strin
         )
         .ok()?;
 
-        // The product string is what tells a receiver apart from a plain cabled
-        // device when its product id is not in the known table. It costs one
-        // more IOCTL per collection, so only the callers that need it ask.
-        let product = if want_product {
-            let mut name = [0u16; 128];
-            if HidD_GetProductString(
+        // The product string tells a receiver apart from a plain cabled device
+        // when its product id is not in the known table, and the serial groups
+        // one physical device's collections together. They cost one more IOCTL
+        // per collection, so only the callers that need them ask.
+        let strings = |getter: unsafe fn(HANDLE, *mut core::ffi::c_void, u32) -> bool| {
+            if !want_product {
+                return String::new();
+            }
+            let mut buf = [0u16; 128];
+            if getter(
                 handle,
-                name.as_mut_ptr() as *mut _,
-                (name.len() * size_of::<u16>()) as u32,
+                buf.as_mut_ptr() as *mut _,
+                (buf.len() * size_of::<u16>()) as u32,
             ) {
-                let end = name.iter().position(|&c| c == 0).unwrap_or(0);
-                String::from_utf16_lossy(&name[..end]).trim().to_string()
+                let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
+                String::from_utf16_lossy(&buf[..end]).trim().to_string()
             } else {
                 String::new()
             }
-        } else {
-            String::new()
         };
+        let product = strings(HidD_GetProductString);
+        let serial = strings(HidD_GetSerialNumberString);
 
         let mut preparsed = PHIDP_PREPARSED_DATA(0);
         if !HidD_GetPreparsedData(handle, &mut preparsed) {
             let _ = windows::Win32::Foundation::CloseHandle(handle);
-            return Some((0, 0, 0, 0, product));
+            return Some((0, 0, 0, 0, product, serial));
         }
         let mut caps = HIDP_CAPS::default();
         let status = HidP_GetCaps(preparsed, &mut caps);
         let _ = HidD_FreePreparsedData(preparsed);
         let _ = windows::Win32::Foundation::CloseHandle(handle);
         if status != NTSTATUS(HIDP_STATUS_SUCCESS) {
-            return Some((0, 0, 0, 0, product));
+            return Some((0, 0, 0, 0, product, serial));
         }
         Some((
             caps.UsagePage,
@@ -133,6 +141,7 @@ fn hid_caps(path: &str, want_product: bool) -> Option<(u16, u16, u16, u16, Strin
             caps.InputReportByteLength,
             caps.OutputReportByteLength,
             product,
+            serial,
         ))
     }
 }
@@ -179,8 +188,8 @@ fn enumerate_inner(vid: Option<u16>, want_product: bool) -> Vec<Collection> {
             if vid.is_some_and(|want| want != found_vid) {
                 continue;
             }
-            let (usage_page, usage, input_len, output_len, product) =
-                hid_caps(&path, want_product).unwrap_or((0, 0, 0, 0, String::new()));
+            let (usage_page, usage, input_len, output_len, product, serial) =
+                hid_caps(&path, want_product).unwrap_or((0, 0, 0, 0, String::new(), String::new()));
             out.push(Collection {
                 path,
                 vid: found_vid,
@@ -191,6 +200,7 @@ fn enumerate_inner(vid: Option<u16>, want_product: bool) -> Vec<Collection> {
                 input_len,
                 output_len,
                 product,
+                serial,
             });
         }
         let _ = SetupDiDestroyDeviceInfoList(set);
@@ -278,6 +288,22 @@ impl Hid {
                     GetOverlappedResult(self.handle, &ov, &mut written, false).is_ok()
                 }
             }
+        }
+    }
+
+    /// Sends a feature report. `buf` must start with the report id (0x00 when
+    /// the device has none). HidD's feature calls are synchronous but work on
+    /// an overlapped handle - hidapi on Windows does exactly this.
+    pub fn set_feature(&self, buf: &[u8]) -> bool {
+        unsafe { HidD_SetFeature(self.handle, buf.as_ptr() as *mut _, buf.len() as u32) }
+    }
+
+    /// Reads a feature report into a buffer of `len` bytes; the first byte is
+    /// the report id. Returns None on any failure.
+    pub fn get_feature(&self, len: usize) -> Option<Vec<u8>> {
+        unsafe {
+            let mut buf = vec![0u8; len];
+            HidD_GetFeature(self.handle, buf.as_mut_ptr() as *mut _, len as u32).then_some(buf)
         }
     }
 
