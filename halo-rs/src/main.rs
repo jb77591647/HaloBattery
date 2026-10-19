@@ -14,10 +14,13 @@ mod bt;
 mod corsair;
 mod devices;
 mod eightbitdo;
+mod gwolves;
 mod hid;
 mod hyperx;
 mod jbl;
+mod jm;
 mod keychron;
+mod lamzu;
 mod logitech;
 mod nintendo;
 mod playstation;
@@ -27,6 +30,7 @@ mod razer;
 mod steelseries;
 mod store;
 mod trayicon;
+mod wlmouse;
 mod xinput;
 
 use std::cell::RefCell;
@@ -55,7 +59,7 @@ use provider::Provider;
 slint::include_modules!();
 
 const POLL: Duration = Duration::from_millis(2000);
-const VERSION: &str = "0.9.0";
+const VERSION: &str = "0.10.0";
 
 /// Every vendor protocol the app knows, in poll order. Adding one is a line
 /// here plus a module - nothing else in the app has to change.
@@ -73,6 +77,9 @@ fn all_providers() -> Vec<Box<dyn Provider>> {
         Box::new(playstation::PlayStation::default()),
         Box::new(nintendo::Nintendo::default()),
         Box::new(xinput::XInput::default()),
+        Box::new(wlmouse::WLmouse::default()),
+        Box::new(gwolves::GWolves::default()),
+        Box::new(lamzu::Lamzu::default()),
         Box::new(jbl::Jbl::default()),
         Box::new(steelseries::SteelSeries::default()),
     ]

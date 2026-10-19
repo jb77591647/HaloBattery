@@ -224,6 +224,36 @@ pub fn enumerate_all() -> Vec<Collection> {
     enumerate_inner(None, true)
 }
 
+/// `FeatureReportByteLength` of one collection, asked with a no-access handle
+/// (query only - nothing is sent to the device). The G-Wolves web driver picks
+/// its collection the same way: exactly a 64-byte feature report (65 with the
+/// report id byte) gets the battery request.
+pub fn feature_len(path: &str) -> Option<u16> {
+    unsafe {
+        let w = wide(path);
+        let handle = CreateFileW(
+            PCWSTR(w.as_ptr()),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        )
+        .ok()?;
+        let mut preparsed = PHIDP_PREPARSED_DATA(0);
+        if !HidD_GetPreparsedData(handle, &mut preparsed) {
+            let _ = windows::Win32::Foundation::CloseHandle(handle);
+            return None;
+        }
+        let mut caps = HIDP_CAPS::default();
+        let status = HidP_GetCaps(preparsed, &mut caps);
+        let _ = HidD_FreePreparsedData(preparsed);
+        let _ = windows::Win32::Foundation::CloseHandle(handle);
+        (status == NTSTATUS(HIDP_STATUS_SUCCESS)).then_some(caps.FeatureReportByteLength)
+    }
+}
+
 /// An open collection. Reads and writes carry a timeout, so a device that went
 /// quiet costs milliseconds instead of hanging the poll.
 pub struct Hid {
