@@ -18,9 +18,15 @@ Python 版仍在仓库根目录，未改动，可继续使用。
 - **SteelSeries**：Nova 7 / Nova 5 / GameBuds 耳机（b0 交换）、Rival 3 / Aerox 3 系鼠标（aa / d2 交换）、
   老 Arctis 与 Nova Pro 基站各自的经典交换（九档电量显示「约 NN%」）
 - **JBL**：Quantum 910 被动监听——耳机主动推包，读线程常驻，poll 永不等待
+- **Corsair**：Void v2 / Virtuoso Max / HS80 Max（接口 4 的 65 字节交换，唤醒握手不进软件模式）；
+  Dark Core RGB Pro SE 与 Virtuoso SE/XT 走 bragi/slipstream 路由帧（裸写 / 框式写两套，
+  双重确认应答，电量缓存 + 冷却避免 7 秒窗口拖住轮询）
+- **HyperX**：Cloud II Wireless 接收器（0xFF90:0x0303 集合，06 FF BB 命令，电量 + 充电位）
+- **ASUS**：ROG / TUF 无线鼠标约 30 个 PID（00 12 07 命令，12 07 回显校验，老型号四档×25%）
 - Pulsar / ATK / VXE / Hitscan 无线鼠标走 HID 协议（帧格式 0x08 + 0x04）
 - 每行设备悬停出「改名」，改名持久化到 `%APPDATA%\HaloBattery\store.txt`
-- 电量历史同文件落盘：只记变化，每设备保留最近 120 点（后续做曲线展示）
+- 电量历史同文件落盘：只记变化，每设备保留最近 120 点；有历史变化的行在电量条右侧
+  画**迷你历史曲线**（最近 16 点降采样，红/琥珀/蓝按电量着色）
 - 托盘菜单可开关「开机自启」（HKCU Run，无需提权）
 - 每 2 秒轮询一次；对从不应答的 HID 通道自动退避，稳态一轮约 8 ms
 
@@ -52,6 +58,9 @@ src/devices.rs    设备模型（kind / source / stale / approx）与「两次�
 src/bt.rs         蓝牙：SetupAPI 枚举 BTHENUM + BTHLE，按 MAC 合并，音频服务判耳机
 src/logitech.rs   Logitech HID++ 2.0 + 1.0 寄存器回落，接收器多槽位
 src/razer.rs      Razer 90 字节 feature report：忙等/外占重试、接口探测缓存
+src/corsair.rs    Corsair：Void v2 握手交换 + bragi/slipstream 路由帧（双重确认、读冷却）
+src/hyperx.rs     HyperX Cloud II Wireless 接收器：06 FF BB 命令交换
+src/asus.rs       ASUS ROG/TUF 鼠标：00 12 07 命令、回显校验、四档老型号
 src/steelseries.rs SteelSeries：Nova/GameBuds b0 交换、Rival/Aerox 鼠标、老 Arctis 经典交换
 src/jbl.rs        JBL Quantum 910：常驻读线程收耳机主动上报（无请求帧）
 src/store.rs      重命名 + 电量历史持久化（%APPDATA%\HaloBattery\store.txt，纯文本）
@@ -85,7 +94,7 @@ tools/shot.py     PrintWindow 抓窗口成 PNG（脚本本身要先声明 DPI �
 刚显示时返回 1.0。任一取值偏小，夹取就会放行一个越界的 y，窗口下半截落到屏幕外
 ——DWM 不绘制屏幕外部分，看起来就是「界面被截断」。
 
-## 与 Python 版的差异（v0.5 范围）
+## 与 Python 版的差异（v0.6 范围）
 
 已移植：蓝牙、**Logitech HID++ 2.0 + 1.0**、**Razer feature report 协议**
 （鼠标 / 键盘 / HyperSpeed 接收器；BlackShark V2 Pro 2020 走专属线缆协议、
@@ -93,20 +102,26 @@ Barracuda Pro 接收器走 PA 协议，这两个子协议未移植，对应 PID 
 **SteelSeries**（Nova 7 / Nova 5 / GameBuds 耳机、Rival 3 / Aerox 3 系鼠标、
 老 Arctis 与 Nova Pro 基站的经典交换；Rival 3 无线应答布局上游尚无硬件确认，
 两种候选布局都接受）、**JBL Quantum 910 Wireless**（接收器主动推包，读线程常驻）、
+**Corsair**（Void v2 / Virtuoso Max / HS80 Max 接收器交换；Dark Core RGB Pro SE
+与 Virtuoso SE/XT 的 bragi/slipstream 路由帧——裸写与框式写两套帧型、双重确认
+应答、SE 接收器先跑会话再问属性；轮询节奏加 120s 成功 / 60s 失败冷却，
+协议不变只调节律）、**HyperX Cloud II Wireless**（0x0696 / 0x018B 两版接收器）、
+**ASUS ROG / TUF 无线鼠标**（约 30 个 PID，G-Helper 协议，老型号四档×25%），
 Pulsar 系鼠标、多设备同框、休眠灰显、粗档位显示、失焦隐藏、单实例、
 **托盘图标随电量变化**（软件绘制电量条，取在线设备里的最低非充电电量，
 全在充电时取最低充电电量，无设备时灰色）、**开机自启**（托盘菜单开关，HKCU Run）、
-**重命名设备**（行内编辑，持久化）、**电量历史落盘**（只记变化，每设备 120 点）。
+**重命名设备**（行内编辑，持久化）、**电量历史落盘 + 迷你曲线**（只记变化，
+每设备 120 点；行内渲染最近 16 点降采样柱状图）。
 
 Razer 移植保留了 Python 版踩坑换来的两个细节：RGB 软件（Synapse/Chroma）
 与电量读取共用集合时，「成功状态 + 类别不匹配」的外占包要继续读并重发；
 键盘只在特定接口上应答，工作 (接口, 事务 id) 对缓存、拒绝 feature report
 的接口冷处理 5 分钟。
 
-**尚未移植**：其余 25 个厂商协议（Corsair、HyperX、Asus、Xbox / PlayStation /
-Switch 手柄等，见 `providers/__init__.py` 的清单）。
+**尚未移植**：其余 22 个厂商协议（Xbox / PlayStation / Switch 手柄、8BitDo、
+Keychron 等，见 `providers/__init__.py` 的清单）。
 
-其它暂缺：设置界面、电量历史曲线展示（数据已在落盘）。
+其它暂缺：设置界面。
 
 ## 许可证
 

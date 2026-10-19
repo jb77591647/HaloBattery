@@ -8,10 +8,13 @@
 
 #![windows_subsystem = "windows"]
 
+mod asus;
 mod autostart;
 mod bt;
+mod corsair;
 mod devices;
 mod hid;
+mod hyperx;
 mod jbl;
 mod logitech;
 mod provider;
@@ -47,7 +50,7 @@ use provider::Provider;
 slint::include_modules!();
 
 const POLL: Duration = Duration::from_millis(2000);
-const VERSION: &str = "0.5.0";
+const VERSION: &str = "0.6.0";
 
 /// Every vendor protocol the app knows, in poll order. Adding one is a line
 /// here plus a module - nothing else in the app has to change.
@@ -57,6 +60,9 @@ fn all_providers() -> Vec<Box<dyn Provider>> {
         Box::new(logitech::Logitech::default()),
         Box::new(pulsar::Pulsar::default()),
         Box::new(razer::Razer::default()),
+        Box::new(corsair::Corsair::default()),
+        Box::new(hyperx::HyperX::default()),
+        Box::new(asus::Asus::default()),
         Box::new(jbl::Jbl::default()),
         Box::new(steelseries::SteelSeries::default()),
     ]
@@ -139,8 +145,12 @@ fn bench() {
 /// Layout preview with sample rows: `halo-battery.exe --demo`.
 fn demo() {
     let ui = Flyout::new().expect("window");
+    let mut first = row_for("HM-22", "headset", "蓝牙 · 已连接", 70, false, false);
+    first.spark = ModelRc::new(VecModel::from(vec![
+        82, 80, 78, 76, 74, 71, 68, 66, 63, 60, 56, 52, 46, 40, 33, 25,
+    ]));
     let rows = vec![
-        row_for("HM-22", "headset", "蓝牙 · 已连接", 70, false, false),
+        first,
         row_for("MX Master 3S", "mouse", "2.4G · 已连接", 55, false, false),
         approx_row("Logitech G535", "headset", "2.4G · 已连接", 50, "约 50%（良好）"),
         row_for("K380 键盘", "keyboard", "蓝牙 · 未应答，显示上次读数", 12, false, true),
@@ -173,6 +183,7 @@ fn row_for(name: &str, kind: &str, detail: &str, level: i32, charging: bool, sta
         charging,
         stale,
         approx: "".into(),
+        spark: ModelRc::default(),
     }
 }
 
@@ -304,13 +315,21 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
                 if changed {
                     last = list.clone();
                     *devices_now.lock().unwrap() = list.clone();
-                    let rows: Vec<DeviceRow> = {
+                    // Plain data only: ModelRc is not Send, so the ViewModel
+                    // rows are assembled inside the event-loop closure.
+                    let rows_src: Vec<(Device, String, Vec<i32>)> = {
                         let store = store.lock().unwrap();
                         list.iter()
-                            .map(|d| row_of(d, &store))
+                            .map(|d| {
+                                (
+                                    d.clone(),
+                                    store.name_for(&d.key, &d.name).to_owned(),
+                                    spark_levels(&store, &d.key),
+                                )
+                            })
                             .collect()
                     };
-                    let count = rows.len();
+                    let count = rows_src.len();
                     let stamp = clock();
                     // A row count change means a height change, and a taller
                     // flyout can reach past the screen edge where it was placed.
@@ -346,6 +365,10 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
                     let weak = weak.clone();
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(ui) = weak.upgrade() {
+                            let rows: Vec<DeviceRow> = rows_src
+                                .iter()
+                                .map(|(d, name, spark)| row_vm(d, name, spark))
+                                .collect();
                             let model = ModelRc::new(VecModel::from(rows));
                             ui.set_devices(model);
                             ui.set_updated(stamp.into());
@@ -570,7 +593,7 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
     slint::run_event_loop()
 }
 
-fn row_of(d: &Device, store: &store::Store) -> DeviceRow {
+fn row_vm(d: &Device, name: &str, spark: &[i32]) -> DeviceRow {
     let bus = match d.source {
         Source::Bluetooth => "蓝牙",
         Source::Hid => "2.4G",
@@ -586,13 +609,32 @@ fn row_of(d: &Device, store: &store::Store) -> DeviceRow {
     };
     DeviceRow {
         key: d.key.clone().into(),
-        name: store.name_for(&d.key, &d.name).to_owned().into(),
+        name: name.to_owned().into(),
         kind: d.kind.as_str().into(),
         detail: detail.into(),
         level: d.level as i32,
         charging: d.charging,
         stale: d.stale,
         approx: d.approx.clone().into(),
+        spark: ModelRc::new(VecModel::from(spark.to_vec())),
+    }
+}
+
+/// The newest recorded levels, downsampled to SPARK_POINTS bars. History
+/// only stores changes, so the points are unevenly spaced in time - the
+/// chart is a shape of recent drift, not a time axis.
+const SPARK_POINTS: usize = 16;
+
+fn spark_levels(store: &store::Store, key: &str) -> Vec<i32> {
+    match store.history.get(key) {
+        None => Vec::new(),
+        Some(h) if h.len() <= SPARK_POINTS => h.iter().map(|p| p.level as i32).collect(),
+        Some(h) => {
+            let n = h.len();
+            (0..SPARK_POINTS)
+                .map(|i| h[i * (n - 1) / (SPARK_POINTS - 1)].level as i32)
+                .collect()
+        }
     }
 }
 
