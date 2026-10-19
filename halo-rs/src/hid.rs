@@ -307,6 +307,17 @@ impl Hid {
         }
     }
 
+    /// Like `get_feature`, but sends `id` as the report id of the request.
+    /// hidapi's `get_feature_report(report_id, len)` does exactly this; some
+    /// devices (a DualShock 4's trigger report) only answer when asked by id.
+    pub fn get_feature_report(&self, id: u8, len: usize) -> Option<Vec<u8>> {
+        unsafe {
+            let mut buf = vec![0u8; len];
+            buf[0] = id;
+            HidD_GetFeature(self.handle, buf.as_mut_ptr() as *mut _, len as u32).then_some(buf)
+        }
+    }
+
     pub fn read(&self, timeout_ms: u32) -> Option<Vec<u8>> {
         unsafe {
             let _ = ResetEvent(self.event);

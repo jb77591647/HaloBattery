@@ -27,6 +27,12 @@ Python 版仍在仓库根目录，未改动，可继续使用。
   byte 20 电量）
 - **8BitDo**：D-input 模式手柄（Pro 2 / Pro 3 / SN30 / SF30）——**只监听，绝不切模式**（切模式
   会让 DirectInput 游戏失灵，上游 #101）；电量来自 Steam/游戏切换后的增强报告 byte 14
+- **PlayStation**：DualShock 4 / DualSense / Edge——USB 直读输入报告（顺手发触发 feature report，
+  USB 上无害）；蓝牙**只监听**（#96：切完整报告会断 DirectInput），Steam 已切换时读 0x11 / 0x31
+  报告；线缆+蓝牙同连只显示一个图标；DS4 USB 无线适配器识别「未连接手柄」的空读数
+- **Nintendo Switch**：Pro Controller / Joy-Con 蓝牙——先监听 0x30/0x31 完整报告，未切换则发一条
+  只读的 0x02 子命令（中性震动数据，不会振动），从报告头 byte 2 的高半字节读电量档位（0..8 档）；
+  USB 不读（线缆上即充电）
 - Pulsar / ATK / VXE / Hitscan 无线鼠标走 HID 协议（帧格式 0x08 + 0x04）
 - 每行设备悬停出「改名」，改名持久化到 `%APPDATA%\HaloBattery\store.txt`
 - 电量历史同文件落盘：只记变化，每设备保留最近 120 点；有历史变化的行在电量条右侧
@@ -67,6 +73,8 @@ src/hyperx.rs     HyperX Cloud II Wireless 接收器：06 FF BB 命令交换
 src/asus.rs       ASUS ROG/TUF 鼠标：00 12 07 命令、回显校验、四档老型号
 src/keychron.rs   Keychron Ultra-Link 8K / M5：B3 06 feature report 交换
 src/eightbitdo.rs 8BitDo D-input 手柄：被动监听增强报告，绝不切模式
+src/playstation.rs PS4/PS5 手柄：USB 直读输入报告、蓝牙只监听、双连接合并
+src/nintendo.rs    Switch Pro/Joy-Con：0x02 子命令读报告头电量档位，蓝牙限定
 src/steelseries.rs SteelSeries：Nova/GameBuds b0 交换、Rival/Aerox 鼠标、老 Arctis 经典交换
 src/jbl.rs        JBL Quantum 910：常驻读线程收耳机主动上报（无请求帧）
 src/store.rs      重命名 + 电量历史持久化（%APPDATA%\HaloBattery\store.txt，纯文本）
@@ -100,7 +108,7 @@ tools/shot.py     PrintWindow 抓窗口成 PNG（脚本本身要先声明 DPI �
 刚显示时返回 1.0。任一取值偏小，夹取就会放行一个越界的 y，窗口下半截落到屏幕外
 ——DWM 不绘制屏幕外部分，看起来就是「界面被截断」。
 
-## 与 Python 版的差异（v0.7 范围）
+## 与 Python 版的差异（v0.8 范围）
 
 已移植：蓝牙、**Logitech HID++ 2.0 + 1.0**、**Razer feature report 协议**
 （鼠标 / 键盘 / HyperSpeed 接收器；BlackShark V2 Pro 2020 走专属线缆协议、
@@ -114,7 +122,11 @@ Barracuda Pro 接收器走 PA 协议，这两个子协议未移植，对应 PID 
 协议不变只调节律）、**HyperX Cloud II Wireless**（0x0696 / 0x018B 两版接收器）、
 **ASUS ROG / TUF 无线鼠标**（约 30 个 PID，G-Helper 协议，老型号四档×25%）、
 **Keychron**（Ultra-Link 8K 接收器 / M5）、**8BitDo D-input 手柄**（只监听，
-绝不切模式，未切换时显示提示文案），
+绝不切模式，未切换时显示提示文案）、**PlayStation**（DS4 / DualSense / Edge：
+USB 直读 + 触发 feature report、蓝牙只监听、线缆+蓝牙双连接合并、DS4 适配器
+空读数识别；Python 版的「蓝牙全报告模式」开关未移植——设置界面还没做）、
+**Nintendo Switch**（Pro Controller / Joy-Con 蓝牙：监听 0x30/0x31、未切换发
+只读 0x02 子命令、断联后保留 300 s 上次读数；USB 不读），
 Pulsar 系鼠标、多设备同框、休眠灰显、粗档位显示、失焦隐藏、单实例、
 **托盘图标随电量变化**（软件绘制电量条，取在线设备里的最低非充电电量，
 全在充电时取最低充电电量，无设备时灰色）、**开机自启**（托盘菜单开关，HKCU Run）、
@@ -126,8 +138,8 @@ Razer 移植保留了 Python 版踩坑换来的两个细节：RGB 软件（Synap
 键盘只在特定接口上应答，工作 (接口, 事务 id) 对缓存、拒绝 feature report
 的接口冷处理 5 分钟。
 
-**尚未移植**：其余 22 个厂商协议（Xbox / PlayStation / Switch 手柄、8BitDo、
-Keychron 等，见 `providers/__init__.py` 的清单）。
+**尚未移植**：Xbox / XInput（含 Windows.Gaming.Input 蓝牙去重）、Steam Deck、
+NZXT 等其余约 18 个厂商协议，见 `providers/__init__.py` 的清单。
 
 其它暂缺：设置界面。
 

@@ -19,6 +19,8 @@ mod hyperx;
 mod jbl;
 mod keychron;
 mod logitech;
+mod nintendo;
+mod playstation;
 mod provider;
 mod pulsar;
 mod razer;
@@ -52,7 +54,7 @@ use provider::Provider;
 slint::include_modules!();
 
 const POLL: Duration = Duration::from_millis(2000);
-const VERSION: &str = "0.7.0";
+const VERSION: &str = "0.8.0";
 
 /// Every vendor protocol the app knows, in poll order. Adding one is a line
 /// here plus a module - nothing else in the app has to change.
@@ -67,6 +69,8 @@ fn all_providers() -> Vec<Box<dyn Provider>> {
         Box::new(asus::Asus::default()),
         Box::new(keychron::Keychron::default()),
         Box::new(eightbitdo::EightBitDo::default()),
+        Box::new(playstation::PlayStation::default()),
+        Box::new(nintendo::Nintendo::default()),
         Box::new(jbl::Jbl::default()),
         Box::new(steelseries::SteelSeries::default()),
     ]
@@ -164,6 +168,7 @@ fn demo() {
             0,
             "仅当 Steam 或游戏占用手柄时显示电量",
         ),
+        row_for("Sony DualSense", "gamepad", "蓝牙 · 已连接", 70, false, false),
         row_for("K380 键盘", "keyboard", "蓝牙 · 未应答，显示上次读数", 12, false, true),
     ];
     ui.set_devices(ModelRc::new(VecModel::from(rows)));
