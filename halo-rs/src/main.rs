@@ -1,0 +1,504 @@
+//! HaloBattery — Rust + Slint rewrite.
+//!
+//! The tray menu is native; the flyout is drawn by Slint in the Fluent design
+//! system that ships with it. Devices come from two providers:
+//!
+//!   * `bt`      Bluetooth, straight from SetupAPI (~4 ms a snapshot)
+//!   * `pulsar`  Pulsar / ATK / VXE / Hitscan mice over HID (~1 ms when idle)
+
+#![windows_subsystem = "windows"]
+
+mod bt;
+mod devices;
+mod hid;
+mod pulsar;
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use slint::{ModelRc, Timer, TimerMode, VecModel};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, POINT};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE};
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongW, SetForegroundWindow,
+    SetWindowLongPtrW, GWL_EXSTYLE, SM_CXSCREEN, SM_CYSCREEN, WS_EX_TOOLWINDOW,
+};
+
+use devices::{Device, Source};
+
+slint::include_modules!();
+
+const POLL: Duration = Duration::from_millis(2000);
+const VERSION: &str = "0.1.0";
+
+fn main() {
+    // Fluent sizes are in device-independent pixels; without per-monitor v2 the
+    // compositor would bitmap-stretch the whole flyout on a scaled display.
+    let dpi_ok = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--probe") {
+        probe();
+        return;
+    }
+    if args.iter().any(|a| a == "--demo") {
+        demo();
+        return;
+    }
+    if args.iter().any(|a| a == "--about") {
+        about_only();
+        return;
+    }
+    if args.iter().any(|a| a == "--bench") {
+        bench();
+        return;
+    }
+    let preview = args.iter().any(|a| a == "--preview");
+    if let Err(e) = run(preview) {
+        eprintln!("HaloBattery: {e}");
+    }
+}
+
+fn about_only() {
+    let ui = About::new().expect("window");
+    ui.set_version(VERSION.into());
+    ui.show().ok();
+    let timer = Timer::default();
+    timer.start(TimerMode::SingleShot, Duration::from_secs(30), || {
+        slint::quit_event_loop().ok();
+    });
+    std::mem::forget(timer);
+    slint::run_event_loop().ok();
+}
+
+/// Process start to a live tray icon and a laid-out flyout.
+fn bench() {
+    let t = Instant::now();
+    let ui = Flyout::new().expect("window");
+    let tray = Tray::new().expect("tray");
+    ui.show().ok();
+    tray.show().ok();
+    println!("ready in {} ms", t.elapsed().as_millis());
+}
+
+/// Layout preview with sample rows: `halo-battery.exe --demo`.
+fn demo() {
+    let ui = Flyout::new().expect("window");
+    let rows = vec![
+        row_for("HM-22", "headset", "蓝牙 · 已连接", 70, false, false),
+        row_for("8K 无线鼠标（Compx 接收器）", "mouse", "2.4G · 已连接", 55, false, false),
+        row_for("K380 键盘", "keyboard", "蓝牙 · 未应答，显示上次读数", 12, false, true),
+    ];
+    ui.set_devices(ModelRc::new(VecModel::from(rows)));
+    ui.set_updated("17:20:31".into());
+    place(&ui);
+    ui.show().ok();
+    fit(&ui, 3);
+    decorate_later(ui.as_weak());
+    if let Some(h) = window_handle(&ui, w!("HaloBattery")) {
+        unsafe {
+            let _ = SetForegroundWindow(h);
+        }
+    }
+    let timer = Timer::default();
+    timer.start(TimerMode::SingleShot, Duration::from_secs(60), || {
+        slint::quit_event_loop().ok();
+    });
+    std::mem::forget(timer);
+    slint::run_event_loop().ok();
+}
+
+fn row_for(name: &str, kind: &str, detail: &str, level: i32, charging: bool, stale: bool) -> DeviceRow {
+    DeviceRow {
+        name: name.into(),
+        kind: kind.into(),
+        detail: detail.into(),
+        level,
+        charging,
+        stale,
+    }
+}
+
+fn probe() {
+    unsafe {
+        use windows::Win32::UI::HiDpi::GetDpiForSystem;
+        println!("DPI: system={}", GetDpiForSystem());
+    }
+    let mut bt_provider = bt::Bluetooth::default();
+    let mut pulsar_provider = pulsar::Pulsar::default();
+
+    for round in 1..=8 {
+        let t = Instant::now();
+        let mut list = bt_provider.poll();
+        let bt_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+        let t = Instant::now();
+        list.extend(pulsar_provider.poll());
+        let hid_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+        println!(
+            "第 {} 轮：蓝牙 {:.1} ms，HID {:.1} ms，共 {} 台",
+            round,
+            bt_ms,
+            hid_ms,
+            list.len()
+        );
+        if round == 1 {
+            for d in &list {
+                println!(
+                    "  {:<28} {:>3}%  {}  {}",
+                    d.name,
+                    d.level,
+                    d.source.as_str(),
+                    if d.stale {
+                        "未应答（上次读数）"
+                    } else if d.charging {
+                        "充电中"
+                    } else if d.online {
+                        "已连接"
+                    } else {
+                        "离线"
+                    }
+                );
+            }
+        }
+    }
+}
+
+fn run(preview: bool) -> Result<(), slint::PlatformError> {
+    // one tray icon, one poller
+    unsafe {
+        let _ = CreateMutexW(None, true, w!("HaloBatteryRustSingleInstance"));
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            return Ok(());
+        }
+    }
+
+    let flyout = Flyout::new()?;
+    let about = About::new()?;
+    let tray = Tray::new()?;
+    about.set_version(VERSION.into());
+
+    // ---- state shared with the poller
+    let devices_now: Arc<Mutex<Vec<Device>>> = Arc::new(Mutex::new(Vec::new()));
+    let wake = Arc::new(AtomicBool::new(false));
+    let hidden = Rc::new(RefCell::new(false));
+
+
+    // ---- poller
+    {
+        let devices_now = devices_now.clone();
+        let wake = wake.clone();
+        let weak = flyout.as_weak();
+        std::thread::spawn(move || {
+            let mut bt_provider = bt::Bluetooth::default();
+            let mut pulsar_provider = pulsar::Pulsar::default();
+            let mut last: Vec<Device> = Vec::new();
+            loop {
+                let mut list = bt_provider.poll();
+                list.extend(pulsar_provider.poll());
+                // online first, charging next, then by name
+                list.sort_by(|a, b| {
+                    b.online
+                        .cmp(&a.online)
+                        .then(b.charging.cmp(&a.charging))
+                        .then(a.name.cmp(&b.name))
+                });
+
+                let changed = !devices::same(&list, &last);
+                if changed {
+                    last = list.clone();
+                    *devices_now.lock().unwrap() = list.clone();
+                    let rows: Vec<DeviceRow> = list.iter().map(row_of).collect();
+                    let count = rows.len();
+                    let stamp = clock();
+                    let weak = weak.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = weak.upgrade() {
+                            let model = ModelRc::new(VecModel::from(rows));
+                            ui.set_devices(model);
+                            ui.set_updated(stamp.into());
+                            ui.set_busy(false);
+                            fit(&ui, count);
+                        }
+                    });
+                }
+
+                let deadline = Instant::now() + POLL;
+                while Instant::now() < deadline {
+                    if wake.swap(false, Ordering::SeqCst) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+            }
+        });
+    }
+
+    // ---- tray
+    {
+        let weak = flyout.as_weak();
+        let wake = wake.clone();
+        tray.on_toggle(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.window().is_visible() {
+                ui.hide().ok();
+            } else {
+                place(&ui);
+                ui.show().ok();
+                if let Some(h) = window_handle(&ui, w!("HaloBattery")) {
+                    unsafe {
+                        let _ = SetForegroundWindow(h);
+                    }
+                }
+                wake.store(true, Ordering::SeqCst);
+            }
+        });
+    }
+    {
+        let weak = flyout.as_weak();
+        let wake = wake.clone();
+        tray.on_refresh(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_busy(true);
+            }
+            wake.store(true, Ordering::SeqCst);
+        });
+    }
+    {
+        let weak = about.as_weak();
+        tray.on_open_about(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.show().ok();
+                if let Some(h) = window_handle(&ui, w!("关于 HaloBattery")) {
+                    unsafe {
+                        let _ = SetForegroundWindow(h);
+                    }
+                }
+            }
+        });
+    }
+    tray.on_quit(|| {
+        slint::quit_event_loop().ok();
+    });
+
+    // ---- flyout callbacks
+    {
+        let wake = wake.clone();
+        let weak = flyout.as_weak();
+        flyout.on_refresh(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_busy(true);
+            }
+            wake.store(true, Ordering::SeqCst);
+        });
+    }
+    {
+        let weak = about.as_weak();
+        flyout.on_open_about(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.show().ok();
+            }
+        });
+    }
+    {
+        let weak = flyout.as_weak();
+        flyout.on_close_requested(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.hide().ok();
+            }
+        });
+    }
+    {
+        let weak = about.as_weak();
+        about.on_close_requested(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.hide().ok();
+            }
+        });
+    }
+
+    // ---- hide when focus goes elsewhere (a flyout, not a window)
+    //
+    // Clicking a tray icon does not always hand us the foreground: Windows may
+    // keep it on the taskbar, so the check needs a grace period after showing
+    // and two consecutive misses, or a flyout opened that way would vanish.
+    let grace = Rc::new(RefCell::new(Instant::now()));
+    let misses = Rc::new(RefCell::new(0u8));
+    if !preview {
+        let weak = flyout.as_weak();
+        let grace = grace.clone();
+        let misses = misses.clone();
+        let timer = Timer::default();
+        timer.start(TimerMode::Repeated, Duration::from_millis(250), move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if !ui.window().is_visible() {
+                *grace.borrow_mut() = Instant::now();
+                *misses.borrow_mut() = 0;
+                return;
+            }
+            if grace.borrow().elapsed() < Duration::from_millis(1200) {
+                return;
+            }
+            if let Some(h) = window_handle(&ui, w!("HaloBattery")) {
+                if unsafe { GetForegroundWindow() } != h {
+                    let mut n = misses.borrow_mut();
+                    *n += 1;
+                    if *n >= 2 {
+                        ui.hide().ok();
+                    }
+                } else {
+                    *misses.borrow_mut() = 0;
+                }
+            }
+        });
+        std::mem::forget(timer);
+    }
+
+    let _ = hidden;
+    tray.show()?;
+    // The HWND only exists once the window has been shown: show it off screen
+    // for one frame so the tool-window style and rounded corners can be applied.
+    flyout.window().set_position(slint::PhysicalPosition::new(-20000, -20000));
+    flyout.show()?;
+    fit(&flyout, 0);
+    decorate_later(flyout.as_weak());
+    if preview {
+        // `--preview` opens the real flyout with live data instead of hiding it,
+        // so the poller -> model -> layout path can be looked at.
+        wake.store(true, Ordering::SeqCst);
+        place(&flyout);
+        flyout.show()?;
+        if let Some(h) = window_handle(&flyout, w!("HaloBattery")) {
+            unsafe {
+                let _ = SetForegroundWindow(h);
+            }
+        }
+    } else {
+        flyout.hide().ok();
+    }
+    slint::run_event_loop()
+}
+
+fn row_of(d: &Device) -> DeviceRow {
+    let bus = match d.source {
+        Source::Bluetooth => "蓝牙",
+        Source::Hid => "2.4G",
+    };
+    let detail = if d.stale {
+        format!("{bus} · 未应答，显示上次读数")
+    } else if d.charging {
+        format!("{bus} · 充电中")
+    } else if d.online {
+        format!("{bus} · 已连接")
+    } else {
+        bus.to_string()
+    };
+    DeviceRow {
+        name: d.name.clone().into(),
+        kind: d.kind.as_str().into(),
+        detail: detail.into(),
+        level: d.level as i32,
+        charging: d.charging,
+        stale: d.stale,
+    }
+}
+
+fn clock() -> String {
+    let t = unsafe { GetLocalTime() };
+    format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond)
+}
+
+/// The native window only exists a moment after ; retry briefly instead
+/// of racing the event loop.
+fn decorate_later(weak: slint::Weak<Flyout>) {
+    let attempts = Rc::new(RefCell::new(0u32));
+    let timer = Rc::new(Timer::default());
+    let handle = timer.clone();
+    let counter = attempts.clone();
+    timer.start(TimerMode::Repeated, Duration::from_millis(60), move || {
+        let Some(ui) = weak.upgrade() else {
+            handle.stop();
+            return;
+        };
+        if let Some(hwnd) = window_handle(&ui, w!("HaloBattery")) {
+            decorate(Some(hwnd));
+            handle.stop();
+            return;
+        }
+        let mut n = counter.borrow_mut();
+        *n += 1;
+        if *n > 25 {
+            handle.stop();
+        }
+    });
+    std::mem::forget(timer);
+}
+
+/// The flyout is a frameless, always-on-top window that must stay out of
+/// Alt-Tab and the taskbar, with the rounded corners the rest of Windows 11 has.
+fn decorate(hwnd: Option<HWND>) {
+    let Some(hwnd) = hwnd else { return };
+    unsafe {
+        let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (style | WS_EX_TOOLWINDOW.0) as isize);
+        const DWMWCP_ROUND: u32 = 2;
+        let pref: u32 = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &pref as *const u32 as *const _,
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+}
+
+fn window_handle(ui: &impl slint::ComponentHandle, title: PCWSTR) -> Option<HWND> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let slint_handle = ui.window().window_handle();
+    if let Ok(handle) = slint_handle.window_handle() {
+        if let RawWindowHandle::Win32(h) = handle.as_raw() {
+            return Some(HWND(h.hwnd.get() as *mut _));
+        }
+    }
+    // The winit backend does not always hand its handle to Slint, so fall back
+    // to the window title. Each top-level window needs its own title here, or
+    // the about dialog would end up with the flyout's handle.
+    unsafe { FindWindowW(PCWSTR::null(), title) }.ok()
+}
+
+/// Slint lays the flyout out in logical pixels; make sure the native window is
+/// that wide once the monitor's scale factor is known.
+fn fit(ui: &impl slint::ComponentHandle, rows: usize) {
+    // 56px header + 64px per row + 44px footer, matching the layout in app.slint
+    let height = 100.0 + rows.max(1) as f32 * 64.0;
+    ui.window()
+        .set_size(slint::LogicalSize::new(336.0, height));
+}
+
+/// Bottom-right of the cursor, kept on screen, the way the notification area
+/// flyouts open.
+fn place(ui: &impl slint::ComponentHandle) {
+    let window = ui.window();
+    let size = window.size();
+    let (w, h) = (size.width as i32, size.height as i32);
+    let mut point = POINT::default();
+    if unsafe { GetCursorPos(&mut point) }.is_err() {
+        return;
+    }
+    let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    let mut x = point.x - w + 24;
+    let mut y = point.y - h - 8;
+    if y < 8 {
+        y = point.y + 8;
+    }
+    x = x.clamp(8, (sw - w - 8).max(8));
+    y = y.clamp(8, (sh - h - 8).max(8));
+    window.set_position(slint::PhysicalPosition::new(x, y));
+}

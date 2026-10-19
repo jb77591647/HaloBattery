@@ -1,0 +1,362 @@
+// HaloBattery — Fluent (Windows 11) flyout and about dialog.
+//
+// The tray menu is a native Win32 menu; its look comes from Windows. Everything
+// drawn here is the same design language by hand: #F9F9F9 surface, 8px radius,
+// 1px #E1E1E1 border, 13px body text, accent #0067C0.
+//
+// Geometry is explicit on purpose. The flyout is a fixed 336px column, and
+// nested layouts kept handing their leftover space to the first child, which
+// pushed every row ~40px down and squeezed the last device out of the window.
+
+import { AboutSlint, Button } from "std-widgets.slint";
+
+export struct DeviceRow {
+    name: string,
+    kind: string,
+    detail: string,
+    level: int,
+    charging: bool,
+    stale: bool,
+}
+
+component BatteryBar inherits Rectangle {
+    in property <int> level: 0;
+    in property <bool> charging: false;
+    in property <bool> muted: false;
+
+    height: 4px;
+    border-radius: 2px;
+    background: #E5E5E5;
+
+    Rectangle {
+        x: 0;
+        y: 0;
+        height: parent.height;
+        width: parent.width * (root.level / 100.0);
+        border-radius: 2px;
+        background: root.muted ? #BDBDBD : (root.charging ? #0F7B0F : (root.level <= 20 ? #C42B1C : #0067C0));
+    }
+}
+
+component GhostButton inherits Rectangle {
+    in property <string> text <=> label.text;
+    in property <bool> primary: false;
+    callback clicked();
+
+    width: label.preferred-width + 24px;
+    height: 26px;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: touch.pressed ? #C7C7C7 : #E1E1E1;
+    background: touch.pressed ? #F0F0F0 : (touch.has-hover ? #F7F7F7 : #FFFFFF);
+
+    label := Text {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        color: #1A1A1A;
+        font-size: 12px;
+        vertical-alignment: center;
+        horizontal-alignment: center;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component DeviceCard inherits Rectangle {
+    in property <DeviceRow> device;
+    in property <bool> divider: false;
+
+    height: 64px;
+    border-radius: 4px;
+    background: hover.has-hover ? #F2F2F2 : transparent;
+
+    // hairline above the row, the way Fluent separates list items
+    Rectangle {
+        x: 30px;
+        y: 0;
+        width: parent.width - 30px;
+        height: 1px;
+        background: #EDEDED;
+        visible: root.divider;
+    }
+
+    hover := TouchArea {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+    }
+
+    Image {
+        x: 10px;
+        y: 22px;
+        width: 20px;
+        height: 20px;
+        opacity: device.stale ? 0.45 : 1.0;
+        source: device.kind == "headset" ? @image-url("../assets/kind_headset.png")
+              : device.kind == "mouse" ? @image-url("../assets/kind_mouse.png")
+              : device.kind == "keyboard" ? @image-url("../assets/kind_keyboard.png")
+              : @image-url("../assets/kind_other.png");
+    }
+
+    Text {
+        x: 38px;
+        y: 10px;
+        width: parent.width - 38px - 58px;
+        height: 18px;
+        text: device.name;
+        color: device.stale ? #6E6E6E : #1A1A1A;
+        font-size: 13px;
+        font-weight: 500;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    Text {
+        x: parent.width - 58px;
+        y: 10px;
+        width: 44px;
+        height: 18px;
+        text: "\{device.level}%";
+        color: device.stale ? #7A7A7A : (device.charging ? #0F7B0F : (device.level <= 20 ? #C42B1C : #1A1A1A));
+        font-size: 13px;
+        font-weight: 500;
+        vertical-alignment: center;
+        horizontal-alignment: right;
+    }
+
+    Text {
+        x: 38px;
+        y: 30px;
+        width: parent.width - 38px - 16px;
+        height: 14px;
+        text: device.detail;
+        color: #7A7A7A;
+        font-size: 11px;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    BatteryBar {
+        x: 38px;
+        y: 48px;
+        width: parent.width - 38px - 16px;
+        level: device.level;
+        charging: device.charging;
+        muted: device.stale;
+    }
+}
+
+export component Flyout inherits Window {
+    in property <[DeviceRow]> devices;
+    in property <string> updated;
+    in property <bool> busy: false;
+
+    callback refresh();
+    callback open-about();
+    callback close-requested();
+
+    title: "HaloBattery";
+    no-frame: true;
+    always-on-top: true;
+    background: #F9F9F9;
+    default-font-family: "Microsoft YaHei UI";
+    width: 336px;
+    // 56px header + rows + 44px footer — keep in sync with fit() in main.rs
+    height: 100px + Math.max(devices.length, 1) * 64px;
+
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        border-radius: 8px;
+        background: #F9F9F9;
+        border-width: 1px;
+        border-color: #E1E1E1;
+
+        // ---- header -------------------------------------------------------
+        Text {
+            x: 16px;
+            y: 8px;
+            width: parent.width - 32px;
+            height: 22px;
+            text: "无线设备";
+            color: #1A1A1A;
+            font-size: 15px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+
+        Text {
+            x: 16px;
+            y: 30px;
+            width: parent.width - 32px;
+            height: 14px;
+            text: root.devices.length == 0 ? "未发现设备" : "\{root.devices.length} 台设备";
+            color: #7A7A7A;
+            font-size: 11px;
+            vertical-alignment: center;
+        }
+
+        GhostButton {
+            x: parent.width - 80px;
+            y: 15px;
+            width: 64px;
+            text: root.busy ? "刷新中" : "刷新";
+            clicked => { root.refresh(); }
+        }
+
+        // ---- rows ---------------------------------------------------------
+        if root.devices.length == 0 : Rectangle {
+            x: 0;
+            y: 56px;
+            width: parent.width;
+            height: 64px;
+
+            Text {
+                x: 16px;
+                y: 14px;
+                width: parent.width - 32px;
+                height: 18px;
+                text: "没有可显示的设备";
+                color: #6E6E6E;
+                font-size: 12px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+
+            Text {
+                x: 16px;
+                y: 34px;
+                width: parent.width - 32px;
+                height: 14px;
+                text: "蓝牙设备与受支持的无线鼠标会出现在这里";
+                color: #9A9A9A;
+                font-size: 11px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        for device[i] in root.devices : DeviceCard {
+            x: 8px;
+            y: 56px + i * 64px;
+            width: parent.width - 16px;
+            device: device;
+            divider: i > 0;
+        }
+
+        // ---- footer -------------------------------------------------------
+        Rectangle {
+            x: 0;
+            y: 56px + Math.max(root.devices.length, 1) * 64px;
+            width: parent.width;
+            height: 44px;
+
+            Text {
+                x: 16px;
+                y: 15px;
+                width: parent.width - 100px;
+                height: 14px;
+                text: "更新于 \{root.updated}";
+                color: #9A9A9A;
+                font-size: 11px;
+                vertical-alignment: center;
+            }
+
+            GhostButton {
+                x: parent.width - 64px;
+                y: 9px;
+                width: 48px;
+                text: "关于";
+                clicked => { root.open-about(); }
+            }
+        }
+    }
+}
+
+export component About inherits Window {
+    in property <string> version;
+    callback close-requested();
+
+    title: "关于 HaloBattery";
+    width: 420px;
+    height: 520px;
+    background: #F9F9F9;
+    default-font-family: "Microsoft YaHei UI";
+
+    VerticalLayout {
+        padding: 20px;
+        spacing: 10px;
+
+        Text {
+            text: "HaloBattery";
+            font-size: 20px;
+            font-weight: 600;
+            color: #1A1A1A;
+        }
+        Text {
+            text: "版本 \{root.version} · MIT 许可 · 使用 Rust 与 Slint 构建";
+            font-size: 12px;
+            color: #6E6E6E;
+            wrap: word-wrap;
+        }
+        Text {
+            text: "读取蓝牙与受支持无线鼠标的电量，常驻托盘，不联网、不上传任何数据。";
+            font-size: 12px;
+            color: #6E6E6E;
+            wrap: word-wrap;
+        }
+
+        Rectangle { height: 1px; background: #E5E5E5; }
+
+        AboutSlint {
+            vertical-stretch: 1;
+        }
+
+        Button {
+            text: "关闭";
+            clicked => { root.close-requested(); }
+        }
+    }
+}
+
+export component Tray inherits SystemTrayIcon {
+    icon: @image-url("../assets/tray.png");
+    tooltip: "HaloBattery";
+    title: "HaloBattery";
+
+    clicked => { root.toggle(); }
+
+    Menu {
+        MenuItem {
+            title: "显示设备";
+            activated => { root.toggle(); }
+        }
+        MenuItem {
+            title: "立即刷新";
+            activated => { root.refresh(); }
+        }
+        MenuSeparator { }
+        MenuItem {
+            title: "关于";
+            activated => { root.open-about(); }
+        }
+        MenuSeparator { }
+        MenuItem {
+            title: "退出";
+            activated => { root.quit(); }
+        }
+    }
+
+    callback toggle();
+    callback refresh();
+    callback open-about();
+    callback quit();
+}
