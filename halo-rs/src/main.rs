@@ -13,9 +13,11 @@ mod autostart;
 mod bt;
 mod corsair;
 mod devices;
+mod eightbitdo;
 mod hid;
 mod hyperx;
 mod jbl;
+mod keychron;
 mod logitech;
 mod provider;
 mod pulsar;
@@ -50,7 +52,7 @@ use provider::Provider;
 slint::include_modules!();
 
 const POLL: Duration = Duration::from_millis(2000);
-const VERSION: &str = "0.6.0";
+const VERSION: &str = "0.7.0";
 
 /// Every vendor protocol the app knows, in poll order. Adding one is a line
 /// here plus a module - nothing else in the app has to change.
@@ -63,6 +65,8 @@ fn all_providers() -> Vec<Box<dyn Provider>> {
         Box::new(corsair::Corsair::default()),
         Box::new(hyperx::HyperX::default()),
         Box::new(asus::Asus::default()),
+        Box::new(keychron::Keychron::default()),
+        Box::new(eightbitdo::EightBitDo::default()),
         Box::new(jbl::Jbl::default()),
         Box::new(steelseries::SteelSeries::default()),
     ]
@@ -153,6 +157,13 @@ fn demo() {
         first,
         row_for("MX Master 3S", "mouse", "2.4G · 已连接", 55, false, false),
         approx_row("Logitech G535", "headset", "2.4G · 已连接", 50, "约 50%（良好）"),
+        approx_row(
+            "8BitDo Pro 2",
+            "gamepad",
+            "蓝牙 · 已连接",
+            0,
+            "仅当 Steam 或游戏占用手柄时显示电量",
+        ),
         row_for("K380 键盘", "keyboard", "蓝牙 · 未应答，显示上次读数", 12, false, true),
     ];
     ui.set_devices(ModelRc::new(VecModel::from(rows)));

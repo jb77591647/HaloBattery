@@ -170,10 +170,17 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    /// Both tests repoint %APPDATA% at their own temp dir; cargo runs them in
+    /// parallel threads, and a `set_var` from one would silently redirect the
+    /// other's Store::load(). One lock keeps them serialized.
+    static APPDATA_LOCK: Mutex<()> = Mutex::new(());
 
     /// Full round trip against a throwaway %APPDATA%.
     #[test]
     fn round_trip() {
+        let _g = APPDATA_LOCK.lock().unwrap();
         let dir = std::env::temp_dir().join(format!("halo-store-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -209,6 +216,7 @@ mod tests {
     /// History keeps only the newest HISTORY_KEEP points.
     #[test]
     fn history_trims() {
+        let _g = APPDATA_LOCK.lock().unwrap();
         let dir = std::env::temp_dir().join(format!("halo-store-trim-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

@@ -5,6 +5,7 @@ pub enum Kind {
     Headset,
     Mouse,
     Keyboard,
+    Gamepad,
     Other,
 }
 
@@ -14,6 +15,7 @@ impl Kind {
             Kind::Headset => "headset",
             Kind::Mouse => "mouse",
             Kind::Keyboard => "keyboard",
+            Kind::Gamepad => "gamepad",
             Kind::Other => "other",
         }
     }

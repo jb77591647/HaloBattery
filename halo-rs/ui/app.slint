@@ -134,6 +134,7 @@ component DeviceCard inherits Rectangle {
         source: device.kind == "headset" ? @image-url("../assets/kind_headset.png")
               : device.kind == "mouse" ? @image-url("../assets/kind_mouse.png")
               : device.kind == "keyboard" ? @image-url("../assets/kind_keyboard.png")
+              : device.kind == "gamepad" ? @image-url("../assets/kind_gamepad.png")
               : @image-url("../assets/kind_other.png");
     }
 
@@ -157,8 +158,8 @@ component DeviceCard inherits Rectangle {
         y: 10px;
         width: 92px;
         height: 18px;
-        text: device.approx != "" ? device.approx : "\{device.level}%";
-        color: device.stale ? #7A7A7A : (device.charging ? #0F7B0F : (device.level <= 20 ? #C42B1C : #1A1A1A));
+        text: has-note ? "—" : (device.approx != "" ? device.approx : "\{device.level}%");
+        color: has-note ? #7A7A7A : (device.stale ? #7A7A7A : (device.charging ? #0F7B0F : (device.level <= 20 ? #C42B1C : #1A1A1A)));
         font-size: 13px;
         font-weight: 500;
         vertical-alignment: center;
@@ -171,7 +172,7 @@ component DeviceCard inherits Rectangle {
         y: 30px;
         width: parent.width - 38px - 16px;
         height: 14px;
-        text: device.detail;
+        text: has-note ? device.approx : device.detail;
         color: #7A7A7A;
         font-size: 11px;
         vertical-alignment: center;
@@ -181,6 +182,9 @@ component DeviceCard inherits Rectangle {
     // Two or more recorded changes get a mini history chart on the right of
     // the battery bar; the bar gives way to it.
     property <bool> has-spark: device.spark.length >= 2;
+    // A note instead of a reading (approx set, level 0): the text belongs in
+    // the detail line and the percentage spot shows a grey dash.
+    property <bool> has-note: device.approx != "" && device.level == 0;
 
     BatteryBar {
         visible: !editing;
