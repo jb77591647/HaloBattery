@@ -552,6 +552,7 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
     }
     {
         let cfg = cfg.clone();
+        let weak = settings_ui.as_weak();
         let wake = wake.clone();
         settings_ui.on_set_interval(move |secs| {
             let secs = secs.clamp(2, 3600) as u64;
@@ -560,25 +561,41 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
             s.interval_secs = secs;
             c.set(s);
             drop(c);
+            // interval is a one-way `in` property: write the new value back,
+            // otherwise the segmented buttons never move.
+            if let Some(ui) = weak.upgrade() {
+                ui.set_interval(secs as i32);
+            }
             wake.store(true, Ordering::SeqCst);
         });
     }
     {
         let cfg = cfg.clone();
+        let weak = settings_ui.as_weak();
         settings_ui.on_set_low_alert(move |on| {
             let mut c = cfg.lock().unwrap();
             let mut s = c.settings;
             s.low_alert = on;
             c.set(s);
+            drop(c);
+            if let Some(ui) = weak.upgrade() {
+                ui.set_low_alert(on);
+            }
         });
     }
     {
         let cfg = cfg.clone();
+        let weak = settings_ui.as_weak();
         settings_ui.on_set_low_at(move |at| {
+            let at = at.clamp(5, 90) as u8;
             let mut c = cfg.lock().unwrap();
             let mut s = c.settings;
-            s.low_at = at.clamp(5, 90) as u8;
+            s.low_at = at;
             c.set(s);
+            drop(c);
+            if let Some(ui) = weak.upgrade() {
+                ui.set_low_at(at as i32);
+            }
         });
     }
     {
