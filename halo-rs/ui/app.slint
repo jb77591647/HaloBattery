@@ -381,8 +381,8 @@ export component Flyout inherits Window {
                 x: parent.width - 64px;
                 y: 9px;
                 width: 48px;
-                text: "关于";
-                clicked => { root.open-about(); }
+                text: "关闭";
+                clicked => { root.close-requested(); }
             }
         }
     }
