@@ -140,6 +140,16 @@ pub fn interpret(btype: u8, blevel: u8, last: Option<u8>) -> Option<(u8, bool, S
         .map(|(_, pct, name)| (*pct, false, format!("约 {pct}%（{name}，粗档位）")))
 }
 
+/// Virtual gamepad buses (ViGEm & co - DS4Windows, reWASD, mapping tools)
+/// hang their child devices off an "&IG_" instance marker and emulate the
+/// Xbox 360 pad, so an XInput slot answers forever with 100 % "charging"
+/// even though no pad exists. When every Microsoft gamepad HID instance on
+/// the machine carries that marker, nothing here is real hardware.
+fn microsoft_all_virtual(infos: &[hid::Collection]) -> bool {
+    let ms: Vec<&hid::Collection> = infos.iter().filter(|d| d.vid == MICROSOFT_VID).collect();
+    !ms.is_empty() && ms.iter().all(|d| d.path.to_ascii_lowercase().contains("&ig_"))
+}
+
 #[derive(Default)]
 pub struct XInput {
     diag: Vec<String>,
@@ -312,6 +322,15 @@ impl Provider for XInput {
         let (base_name, base_vid) = self.base_name(&infos);
         let bt_ids = bluetooth_ids(&infos);
         let bt_only = bluetooth_only_vids(&infos);
+
+        // Ghost pad guard: only virtual Microsoft pads present means there
+        // is no controller at all - XInput slot 0 answers purely because the
+        // virtual bus is loaded.
+        if microsoft_all_virtual(&infos) {
+            self.diag
+                .push("[XInput] 检测到虚拟手柄（ViGEm 类 &IG_ 实例）且无真实手柄，忽略".into());
+            return Vec::new();
+        }
 
         // XInput slots: microseconds per call, four of them per poll.
         let mut slots: Vec<(usize, Option<(u8, bool, String)>)> = Vec::new();
@@ -486,5 +505,51 @@ mod tests {
             r"\\?\hid#vid&045e&pid_0b13&col01#{00001812-0000-1000-8000-00805f9b34fb}"
         ));
         assert!(!is_bluetooth_path(r"\\?\hid#vid_045e&pid_0b12&mi_00#..."));
+    }
+
+    fn col(vid: u16, pid: u16, path: &str) -> hid::Collection {
+        hid::Collection {
+            path: path.into(),
+            vid,
+            pid,
+            interface: -1,
+            usage_page: 1,
+            usage: 5,
+            input_len: 15,
+            output_len: 0,
+            product: "Controller (XBOX 360 For Windows)".into(),
+            serial: String::new(),
+        }
+    }
+
+    #[test]
+    fn ghost_pad_guard() {
+        // ViGEm-style instance: every Microsoft HID path carries &IG_
+        let virt = vec![col(
+            0x045E,
+            0x028E,
+            r"\\?\hid#vid_045e&pid_028e&ig_00#3&8968588&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}",
+        )];
+        assert!(microsoft_all_virtual(&virt));
+
+        // a real wired pad (or its receiver) has no &IG_ marker
+        let real = vec![col(
+            0x045E,
+            0x028E,
+            r"\\?\hid#vid_045e&pid_028e&mi_00#3&8968588&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}",
+        )];
+        assert!(!microsoft_all_virtual(&real));
+
+        // virtual + real together: the real one wins
+        let both: Vec<hid::Collection> = virt.into_iter().chain(real).collect();
+        assert!(!microsoft_all_virtual(&both));
+
+        // no Microsoft hardware at all: nothing to judge here
+        let other = vec![col(
+            0x3537,
+            0x387,
+            r"\\?\hid#vid_3537&pid_0387&mi_00#...",
+        )];
+        assert!(!microsoft_all_virtual(&other));
     }
 }
