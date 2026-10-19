@@ -18,6 +18,61 @@ use std::path::PathBuf;
 
 const HISTORY_KEEP: usize = 120;
 
+/// How long the drain window may reach back before the estimate is stale.
+const DRAIN_WINDOW_MAX: u64 = 48 * 3600;
+/// A descent needs this much drop and wall time to mean anything: below it
+/// the slope is quantisation noise (one percent is a lot of minutes).
+const MIN_DROP: u8 = 2;
+const MIN_SPAN: u64 = 600;
+
+/// Slope over the newest non-increasing run of history points. History only
+/// records changes, so a parked device costs nothing here - but it also
+/// means the run can be a single change hours ago; the span checks guard it.
+fn remaining_secs_impl(hist: &[HistoryPoint]) -> Option<u64> {
+    if hist.len() < 2 {
+        return None;
+    }
+    // walk backwards while the level never rises: the current discharge leg
+    let mut start = hist.len() - 1;
+    while start > 0 && hist[start - 1].level >= hist[start].level {
+        start -= 1;
+    }
+    let run = &hist[start..];
+    if run.len() < 2 {
+        return None;
+    }
+    let first = run.first()?;
+    let last = run.last()?;
+    let drop = first.level as i64 - last.level as i64;
+    let span = last.ts.saturating_sub(first.ts);
+    if drop < MIN_DROP as i64 || span < MIN_SPAN || span > DRAIN_WINDOW_MAX {
+        return None;
+    }
+    let secs_per_percent = span as f64 / drop as f64;
+    let remain = secs_per_percent * last.level as f64;
+    if !remain.is_finite() || remain <= 60.0 || remain > 24.0 * 3600.0 {
+        return None;
+    }
+    Some(remain as u64)
+}
+
+/// "剩约 45 分钟" / "剩约 2 小时 08 分"; empty when there is no estimate.
+pub fn remain_text(remain: Option<u64>) -> String {
+    let Some(secs) = remain else { return String::new() };
+    let mins = (secs / 60).max(1);
+    if mins < 60 {
+        format!("剩约 {mins} 分钟")
+    } else {
+        let h = mins / 60;
+        let m = mins % 60;
+        if m == 0 {
+            format!("剩约 {h} 小时")
+        } else {
+            format!("剩约 {h} 小时 {m:02} 分")
+        }
+    }
+}
+
 pub struct HistoryPoint {
     pub ts: u64,
     pub level: u8,
@@ -142,6 +197,14 @@ impl Store {
         true
     }
 
+    /// Seconds of use left, estimated from the drain slope in the history.
+    /// `None` when the data says nothing useful: charging, flat, too short
+    /// a window, or an extrapolation past 24 h (parked devices would show
+    /// absurd numbers).
+    pub fn remaining_secs(&self, key: &str) -> Option<u64> {
+        remaining_secs_impl(self.history.get(key)?)
+    }
+
     pub fn flush_history(&mut self) {
         if !self.dirty_history {
             return;
@@ -228,5 +291,41 @@ mod tests {
         assert_eq!(s.history["k"].len(), HISTORY_KEEP);
         assert_eq!(s.history["k"].last().unwrap().level, (HISTORY_KEEP + 29) as u8);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn pt(mins_ago: u64, level: u8) -> HistoryPoint {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        HistoryPoint { ts: now - mins_ago * 60, level }
+    }
+
+    #[test]
+    fn drain_estimate() {
+        // 80 -> 68 over 2 hours: 10 min per percent, 68 % left -> ~11.3 h
+        let hist = vec![pt(120, 80), pt(0, 68)];
+        let secs = remaining_secs_impl(&hist).unwrap();
+        let hours = secs as f64 / 3600.0;
+        assert!((11.0..11.7).contains(&hours), "got {hours} h");
+
+        assert_eq!(remain_text(Some(secs)), "剩约 11 小时 20 分");
+        // sub-hour rounding
+        assert_eq!(remain_text(Some(45 * 60)), "剩约 45 分钟");
+        assert_eq!(remain_text(Some(120 * 60)), "剩约 2 小时");
+        assert_eq!(remain_text(None), "");
+
+        // a rise (charge) ends the leg: only the descent after it counts
+        // 90 -> 70 over 4 h: 12 min per percent, 70 % left -> 14 h
+        let hist = vec![pt(300, 40), pt(240, 90), pt(120, 80), pt(0, 70)];
+        let secs = remaining_secs_impl(&hist).unwrap();
+        assert!((13.5..14.5).contains(&(secs as f64 / 3600.0)));
+
+        // flat or barely moved: no estimate
+        assert_eq!(remaining_secs_impl(&[pt(120, 80), pt(0, 79)]), None);
+        assert_eq!(remaining_secs_impl(&[pt(120, 80), pt(0, 80)]), None);
+        assert_eq!(remaining_secs_impl(&[pt(1, 80)]), None);
+        // absurd extrapolation (one drop over days) stays hidden
+        assert_eq!(remaining_secs_impl(&[pt(5000, 80), pt(0, 78)]), None);
     }
 }

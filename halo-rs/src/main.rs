@@ -31,13 +31,16 @@ mod playstation;
 mod provider;
 mod pulsar;
 mod razer;
+mod settings;
 mod steelseries;
 mod store;
+mod toast;
 mod trayicon;
 mod wlmouse;
 mod xinput;
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -62,8 +65,9 @@ use provider::Provider;
 
 slint::include_modules!();
 
-const POLL: Duration = Duration::from_millis(2000);
-const VERSION: &str = "0.12.0";
+/// Poll cadence floor; the configured interval comes from settings.
+const POLL_MIN: Duration = Duration::from_millis(2000);
+const VERSION: &str = "0.13.0";
 
 /// Every vendor protocol the app knows, in poll order. Adding one is a line
 /// here plus a module - nothing else in the app has to change.
@@ -115,6 +119,10 @@ fn main() {
         about_only();
         return;
     }
+    if args.iter().any(|a| a == "--settings-preview") {
+        settings_preview();
+        return;
+    }
     if args.iter().any(|a| a == "--bench") {
         bench();
         return;
@@ -132,6 +140,22 @@ fn main() {
 fn about_only() {
     let ui = About::new().expect("window");
     ui.set_version(VERSION.into());
+    ui.show().ok();
+    let timer = Timer::default();
+    timer.start(TimerMode::SingleShot, Duration::from_secs(30), || {
+        slint::quit_event_loop().ok();
+    });
+    std::mem::forget(timer);
+    slint::run_event_loop().ok();
+}
+
+/// `--settings-preview`: the settings window with sample values, for
+/// screenshots without touching the real config.
+fn settings_preview() {
+    let ui = SettingsPage::new().expect("window");
+    ui.set_interval(10);
+    ui.set_low_alert(true);
+    ui.set_low_at(20);
     ui.show().ok();
     let timer = Timer::default();
     timer.start(TimerMode::SingleShot, Duration::from_secs(30), || {
@@ -170,13 +194,13 @@ fn bench() {
 /// Layout preview with sample rows: `halo-battery.exe --demo`.
 fn demo() {
     let ui = Flyout::new().expect("window");
-    let mut first = row_for("HM-22", "headset", "蓝牙 · 已连接", 70, false, false);
+    let mut first = row_for("HM-22", "headset", "蓝牙 · 已连接 · 剩约 2 小时 08 分", 70, false, false);
     first.spark = ModelRc::new(VecModel::from(vec![
         82, 80, 78, 76, 74, 71, 68, 66, 63, 60, 56, 52, 46, 40, 33, 25,
     ]));
     let rows = vec![
         first,
-        row_for("MX Master 3S", "mouse", "2.4G · 已连接", 55, false, false),
+        row_for("MX Master 3S", "mouse", "2.4G · 已连接 · 剩约 3 小时 20 分", 55, false, false),
         approx_row("Logitech G535", "headset", "2.4G · 已连接", 50, "约 50%（良好）"),
         approx_row(
             "8BitDo Pro 2",
@@ -216,6 +240,7 @@ fn row_for(name: &str, kind: &str, detail: &str, level: i32, charging: bool, sta
         charging,
         stale,
         approx: "".into(),
+        remain: "".into(),
         spark: ModelRc::default(),
     }
 }
@@ -301,6 +326,7 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
 
     let flyout = Flyout::new()?;
     let about = About::new()?;
+    let settings_ui = SettingsPage::new()?;
     let tray = Tray::new()?;
     about.set_version(VERSION.into());
 
@@ -310,7 +336,8 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
     let hidden = Rc::new(RefCell::new(false));
     // renames + battery history, shared with the rename callback
     let store: Arc<Mutex<store::Store>> = Arc::new(Mutex::new(store::Store::load()));
-
+    // poll interval + low-battery alert, shared with the settings window
+    let cfg: Arc<Mutex<settings::Store>> = Arc::new(Mutex::new(settings::Store::load()));
 
     // ---- poller
     {
@@ -319,12 +346,20 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
         let weak = flyout.as_weak();
         let tray_weak = tray.as_weak();
         let store = store.clone();
+        let cfg = cfg.clone();
         std::thread::spawn(move || {
             let mut providers = all_providers();
             let mut last: Vec<Device> = Vec::new();
             let mut last_count = 0usize;
             let mut last_icon: Option<(u8, bool)> = None;
+            // device keys that already fired a low-battery toast; cleared by
+            // charging or by climbing back above threshold + hysteresis
+            let mut alerted: HashMap<String, bool> = HashMap::new();
             loop {
+                let (interval, low_alert, low_at) = {
+                    let s = cfg.lock().unwrap().settings;
+                    (s.interval_secs, s.low_alert, s.low_at)
+                };
                 let mut list: Vec<Device> = Vec::new();
                 for p in providers.iter_mut() {
                     list.extend(p.poll());
@@ -344,13 +379,34 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
                 }
                 store.lock().unwrap().flush_history();
 
+                // low-battery toasts: only real-time readings, only while in
+                // use; hysteresis keeps a hovering device from spamming.
+                if low_alert {
+                    for d in &list {
+                        let hot = d.online && !d.charging && !d.stale && d.level > 0 && d.level <= low_at;
+                        let clear = d.charging || d.level > low_at + 5;
+                        if hot && !alerted.get(&d.key).copied().unwrap_or(false) {
+                            let name = store.lock().unwrap().name_for(&d.key, &d.name).to_owned();
+                            let level = d.level;
+                            let _ = std::thread::Builder::new().spawn(move || {
+                                toast::low_battery(&name, level);
+                            });
+                            alerted.insert(d.key.clone(), true);
+                        } else if clear {
+                            alerted.remove(&d.key);
+                        }
+                    }
+                } else {
+                    alerted.clear();
+                }
+
                 let changed = !devices::same(&list, &last);
                 if changed {
                     last = list.clone();
                     *devices_now.lock().unwrap() = list.clone();
                     // Plain data only: ModelRc is not Send, so the ViewModel
                     // rows are assembled inside the event-loop closure.
-                    let rows_src: Vec<(Device, String, Vec<i32>)> = {
+                    let rows_src: Vec<(Device, String, Vec<i32>, String)> = {
                         let store = store.lock().unwrap();
                         list.iter()
                             .map(|d| {
@@ -358,6 +414,7 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
                                     d.clone(),
                                     store.name_for(&d.key, &d.name).to_owned(),
                                     spark_levels(&store, &d.key),
+                                    store::remain_text(store.remaining_secs(&d.key)),
                                 )
                             })
                             .collect()
@@ -400,7 +457,7 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
                         if let Some(ui) = weak.upgrade() {
                             let rows: Vec<DeviceRow> = rows_src
                                 .iter()
-                                .map(|(d, name, spark)| row_vm(d, name, spark))
+                                .map(|(d, name, spark, remain)| row_vm(d, name, spark, remain))
                                 .collect();
                             let model = ModelRc::new(VecModel::from(rows));
                             ui.set_devices(model);
@@ -414,7 +471,8 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
                     });
                 }
 
-                let deadline = Instant::now() + POLL;
+                let interval = Duration::from_secs(interval).max(POLL_MIN);
+                let deadline = Instant::now() + interval;
                 while Instant::now() < deadline {
                     if wake.swap(false, Ordering::SeqCst) {
                         break;
@@ -472,6 +530,65 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
     tray.on_quit(|| {
         slint::quit_event_loop().ok();
     });
+
+    // ---- 设置窗口：托盘菜单打开；改动即写盘并唤醒轮询线程
+    {
+        let cfg = cfg.clone();
+        let weak = settings_ui.as_weak();
+        tray.on_open_settings(move || {
+            if let Some(ui) = weak.upgrade() {
+                let s = cfg.lock().unwrap().settings;
+                ui.set_interval(s.interval_secs as i32);
+                ui.set_low_alert(s.low_alert);
+                ui.set_low_at(s.low_at as i32);
+                ui.show().ok();
+                if let Some(h) = window_handle(&ui, w!("HaloBattery 设置")) {
+                    unsafe {
+                        let _ = SetForegroundWindow(h);
+                    }
+                }
+            }
+        });
+    }
+    {
+        let cfg = cfg.clone();
+        let wake = wake.clone();
+        settings_ui.on_set_interval(move |secs| {
+            let secs = secs.clamp(2, 3600) as u64;
+            let mut c = cfg.lock().unwrap();
+            let mut s = c.settings;
+            s.interval_secs = secs;
+            c.set(s);
+            drop(c);
+            wake.store(true, Ordering::SeqCst);
+        });
+    }
+    {
+        let cfg = cfg.clone();
+        settings_ui.on_set_low_alert(move |on| {
+            let mut c = cfg.lock().unwrap();
+            let mut s = c.settings;
+            s.low_alert = on;
+            c.set(s);
+        });
+    }
+    {
+        let cfg = cfg.clone();
+        settings_ui.on_set_low_at(move |at| {
+            let mut c = cfg.lock().unwrap();
+            let mut s = c.settings;
+            s.low_at = at.clamp(5, 90) as u8;
+            c.set(s);
+        });
+    }
+    {
+        let weak = settings_ui.as_weak();
+        settings_ui.on_close_requested(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.hide().ok();
+            }
+        });
+    }
 
     // ---- 开机自启（HKCU Run，per-user，无需提权）
     tray.set_autostart_title(
@@ -626,12 +743,12 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
     slint::run_event_loop()
 }
 
-fn row_vm(d: &Device, name: &str, spark: &[i32]) -> DeviceRow {
+fn row_vm(d: &Device, name: &str, spark: &[i32], remain: &str) -> DeviceRow {
     let bus = match d.source {
         Source::Bluetooth => "蓝牙",
         Source::Hid => "2.4G",
     };
-    let detail = if d.stale {
+    let mut detail = if d.stale {
         format!("{bus} · 未应答，显示上次读数")
     } else if d.charging {
         format!("{bus} · 充电中")
@@ -640,6 +757,12 @@ fn row_vm(d: &Device, name: &str, spark: &[i32]) -> DeviceRow {
     } else {
         bus.to_string()
     };
+    // Drain estimate only while in actual use; a stale or charging row has
+    // no trustworthy slope.
+    if !d.stale && !d.charging && d.online && !remain.is_empty() {
+        detail.push_str(" · ");
+        detail.push_str(remain);
+    }
     DeviceRow {
         key: d.key.clone().into(),
         name: name.to_owned().into(),
@@ -649,6 +772,7 @@ fn row_vm(d: &Device, name: &str, spark: &[i32]) -> DeviceRow {
         charging: d.charging,
         stale: d.stale,
         approx: d.approx.clone().into(),
+        remain: remain.to_owned().into(),
         spark: ModelRc::new(VecModel::from(spark.to_vec())),
     }
 }

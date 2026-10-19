@@ -1,0 +1,158 @@
+//! User settings, persisted as plain text next to store.txt.
+//!
+//! Same dependency-free line format as the rename/history file:
+//!
+//! ```text
+//! i 10       <- poll interval, seconds
+//! a 1        <- low-battery alert enabled
+//! t 20       <- low-battery threshold, percent
+//! ```
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+
+/// Poll intervals offered in the settings window, seconds.
+pub const INTERVAL_CHOICES: [u64; 5] = [2, 5, 10, 30, 60];
+/// Low-battery thresholds offered, percent.
+pub const THRESHOLD_CHOICES: [u8; 3] = [15, 20, 30];
+
+const DEFAULT_INTERVAL: u64 = 2;
+const DEFAULT_THRESHOLD: u8 = 20;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Settings {
+    pub interval_secs: u64,
+    pub low_alert: bool,
+    pub low_at: u8,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { interval_secs: DEFAULT_INTERVAL, low_alert: false, low_at: DEFAULT_THRESHOLD }
+    }
+}
+
+/// Clamp to the values the UI offers, so a hand-edited file cannot wedge
+/// the poller.
+fn sanitize(mut s: Settings) -> Settings {
+    if !INTERVAL_CHOICES.contains(&s.interval_secs) {
+        s.interval_secs = DEFAULT_INTERVAL;
+    }
+    if !THRESHOLD_CHOICES.contains(&s.low_at) {
+        s.low_at = DEFAULT_THRESHOLD;
+    }
+    s
+}
+
+#[derive(Default)]
+pub struct Store {
+    pub settings: Settings,
+    path: Option<PathBuf>,
+}
+
+fn file_path() -> Option<PathBuf> {
+    let base = std::env::var("APPDATA").ok()?;
+    let dir = PathBuf::from(base).join("HaloBattery");
+    let _ = std::fs::create_dir_all(&dir);
+    Some(dir.join("settings.txt"))
+}
+
+impl Store {
+    pub fn load() -> Store {
+        Self::read(file_path())
+    }
+
+    /// Testable core: parse from an explicit path, no %APPDATA% hijack.
+    fn read(path: Option<PathBuf>) -> Store {
+        let mut st = Store { path, ..Default::default() };
+        let Some(path) = st.path.clone() else { return st };
+        let Ok(f) = std::fs::File::open(&path) else { return st };
+        let mut fields: HashMap<String, String> = HashMap::new();
+        for line in BufReader::new(f).lines().map_while(Result::ok) {
+            if let Some((tag, val)) = line.trim().split_once(' ') {
+                fields.insert(tag.to_string(), val.to_string());
+            }
+        }
+        st.settings = sanitize(Settings {
+            interval_secs: fields
+                .get("i")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(DEFAULT_INTERVAL),
+            low_alert: fields.get("a").map(|v| v != "0").unwrap_or(false),
+            low_at: fields
+                .get("t")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(DEFAULT_THRESHOLD),
+        });
+        st
+    }
+
+    pub fn set(&mut self, settings: Settings) {
+        self.settings = sanitize(settings);
+        self.save();
+    }
+
+    fn save(&self) {
+        let Some(path) = &self.path else { return };
+        let s = &self.settings;
+        let out = format!("i {}\na {}\nt {}\n", s.interval_secs, s.low_alert as u8, s.low_at);
+        if let Ok(mut f) = std::fs::File::create(path) {
+            let _ = f.write_all(out.as_bytes());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("halo-settings-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn round_trip() {
+        let dir = temp_dir("rt");
+        let path = dir.join("settings.txt");
+
+        {
+            let mut s = Store::read(Some(path.clone()));
+            assert_eq!(s.settings, Settings::default(), "missing file means defaults");
+            s.set(Settings { interval_secs: 30, low_alert: true, low_at: 15 });
+        }
+        {
+            let s = Store::read(Some(path.clone()));
+            assert_eq!(s.settings.interval_secs, 30);
+            assert!(s.settings.low_alert);
+            assert_eq!(s.settings.low_at, 15);
+        }
+        // a hand-edited junk file: unknown values fall back per field, the
+        // alert flag is simply "not 0"
+        {
+            std::fs::write(&path, b"i 7\na yes\nt 99\n").unwrap();
+            let s = Store::read(Some(path));
+            assert_eq!(
+                s.settings,
+                Settings { interval_secs: 2, low_alert: true, low_at: 20 }
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_file_keeps_defaults() {
+        let dir = temp_dir("partial");
+        let path = dir.join("settings.txt");
+        std::fs::write(&path, b"i 60\n").unwrap();
+        let s = Store::read(Some(path));
+        assert_eq!(s.settings.interval_secs, 60);
+        assert!(!s.settings.low_alert, "absent alert flag stays off");
+        assert_eq!(s.settings.low_at, DEFAULT_THRESHOLD);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

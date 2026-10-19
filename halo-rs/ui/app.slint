@@ -8,7 +8,7 @@
 // nested layouts kept handing their leftover space to the first child, which
 // pushed every row ~40px down and squeezed the last device out of the window.
 
-import { AboutSlint, Button, LineEdit } from "std-widgets.slint";
+import { AboutSlint, Button, LineEdit, Switch } from "std-widgets.slint";
 
 export struct DeviceRow {
     /// Stable device key ("bt:<mac>", "steelseries:22A1"); what a rename and
@@ -23,6 +23,9 @@ export struct DeviceRow {
     /// A device that only reports a coarse level sends "约 50%（良好）" here;
     /// it is shown instead of the percentage.
     approx: string,
+    /// "剩约 2 小时 08 分", estimated from the drain slope; empty when the
+    /// history says nothing useful. Appended to the detail line.
+    remain: string,
     /// Recent battery levels (oldest first, 0..100) for the mini history
     /// chart; empty when the device has no recorded changes yet.
     spark: [int],
@@ -50,21 +53,23 @@ component BatteryBar inherits Rectangle {
 component GhostButton inherits Rectangle {
     in property <string> text <=> label.text;
     in property <bool> primary: false;
+    in property <bool> sel: false;
     callback clicked();
 
     width: label.preferred-width + 24px;
     height: 26px;
     border-radius: 4px;
     border-width: 1px;
-    border-color: touch.pressed ? #C7C7C7 : #E1E1E1;
-    background: touch.pressed ? #F0F0F0 : (touch.has-hover ? #F7F7F7 : #FFFFFF);
+    border-color: root.sel ? #0067C0 : (touch.pressed ? #C7C7C7 : #E1E1E1);
+    background: root.sel ? #0067C0
+        : (touch.pressed ? #F0F0F0 : (touch.has-hover ? #F7F7F7 : #FFFFFF));
 
     label := Text {
         x: 0;
         y: 0;
         width: parent.width;
         height: parent.height;
-        color: #1A1A1A;
+        color: root.sel ? #FFFFFF : #1A1A1A;
         font-size: 12px;
         vertical-alignment: center;
         horizontal-alignment: center;
@@ -440,6 +445,85 @@ export component About inherits Window {
     }
 }
 
+export component SettingsPage inherits Window {
+    in property <int> interval;
+    in property <bool> low-alert;
+    in property <int> low-at;
+
+    callback set-interval(int);
+    callback set-low-alert(bool);
+    callback set-low-at(int);
+    callback close-requested();
+
+    title: "HaloBattery 设置";
+    width: 372px;
+    height: 286px;
+    background: #F9F9F9;
+    default-font-family: "Microsoft YaHei UI";
+
+    VerticalLayout {
+        padding: 20px;
+        spacing: 10px;
+
+        Text {
+            text: "设置";
+            font-size: 16px;
+            font-weight: 600;
+            color: #1A1A1A;
+        }
+
+        Text {
+            text: "刷新间隔";
+            font-size: 13px;
+            color: #1A1A1A;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            for t in [2, 5, 10, 30, 60]: GhostButton {
+                text: t == 2 ? "2 秒" : "\{t} 秒";
+                sel: root.interval == t;
+                clicked => { root.set-interval(t); }
+            }
+        }
+
+        Text {
+            text: "低电量提醒";
+            font-size: 13px;
+            color: #1A1A1A;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            VerticalLayout {
+                // centre the switch against the 26px buttons
+                padding-top: 2px;
+                sw := Switch {
+                    checked: root.low-alert;
+                    toggled => { root.set-low-alert(sw.checked); }
+                }
+            }
+            for p in [15, 20, 30]: GhostButton {
+                text: "低于 \{p}%";
+                sel: root.low-at == p;
+                clicked => { root.set-low-at(p); }
+            }
+        }
+
+        Text {
+            text: "提醒以 Windows 通知弹出；每台设备每次降到阈值只提醒一次，插上充电后重置。";
+            font-size: 11px;
+            color: #9A9A9A;
+            wrap: word-wrap;
+        }
+
+        Rectangle { vertical-stretch: 1; }
+
+        Button {
+            text: "关闭";
+            clicked => { root.close-requested(); }
+        }
+    }
+}
+
 export component Tray inherits SystemTrayIcon {
     // Replaced from Rust whenever the battery state changes; starts as the
     // static icon so a window with no devices still shows something.
@@ -463,6 +547,10 @@ export component Tray inherits SystemTrayIcon {
         }
         MenuSeparator { }
         MenuItem {
+            title: "设置…";
+            activated => { root.open-settings(); }
+        }
+        MenuItem {
             title: root.autostart-title;
             activated => { root.toggle-autostart(); }
         }
@@ -481,6 +569,7 @@ export component Tray inherits SystemTrayIcon {
     callback toggle();
     callback refresh();
     callback toggle-autostart();
+    callback open-settings();
     callback open-about();
     callback quit();
 }

@@ -7,10 +7,16 @@ Python 版仍在仓库根目录，未改动，可继续使用。
 
 ## 现在能做什么
 
-- 托盘常驻，左键单击弹出 / 收起浮窗，右键是原生菜单（显示设备 / 立即刷新 / 关于 / 退出）
+- 托盘常驻，左键单击弹出 / 收起浮窗，右键是原生菜单（显示设备 / 立即刷新 / 设置… / 关于 / 退出）
 - 浮窗按 Fluent 布局显示每台设备：图标、名称、总线与状态、电量条、百分比
+- **剩余使用时间**：从历史掉电斜率估算，显示在状态行（「剩约 2 小时 08 分」）；
+  只在真实使用（在线、未充电、有应答）时显示，斜率不可信（样本太短、电量走平、
+  外推超过 24 小时）自动隐藏
 - 电量低于 20% 用 Fluent 的警示红 `#C42B1C`，充电中为绿 `#0F7B0F`，休眠设备灰显
 - 只报粗档位的设备（部分罗技耳机）显示「约 50%（良好）」而不是假精确的百分比
+- **设置窗口**（托盘菜单 → 设置…）：刷新间隔（2/5/10/30/60 秒）、低电量提醒
+  （Windows 原生 Toast，阈值 15/20/30%，每设备每次下降只提醒一次，充电后重置）；
+  配置持久化到 `%APPDATA%\HaloBattery\settings.txt`
 - 蓝牙设备直接读 SetupAPI 的 `DEVPKEY_Bluetooth_Battery`（约 5 ms 一次）
 - **Logitech HID++ 2.0**：接收器 1–6 号槽位、有线 0xFF、0x1004/0x1000/0x1001/0x1F20 四个电量特征，
   没有特征表的 HID++ 1.0 设备回落到 0x0D / 0x07 寄存器（只读）
@@ -36,7 +42,9 @@ Python 版仍在仓库根目录，未改动，可继续使用。
 - **Xbox / XInput**：XInput 4 槽位粗档位（空/低/中/满 → 5/20/55/100%）+ **Windows.Gaming.Input**
   真实百分比（Rust 直调 WinRT，无 PowerShell 子进程）；第三方 Xbox 协议手柄（如 GameSir 接收器
   XInput 报 disconnected）由 WGI 兜底；蓝牙连接回落粗档位（WGI 蓝牙电量不可信，#97/#108），
-  数量不配对时弃用 WGI 结果（Python 版的配对规则原样保留）；线缆上手柄保留上次无线读数
+  数量不配对时弃用 WGI 结果（Python 版的配对规则原样保留）；线缆上手柄保留上次无线读数；
+  **虚拟手柄防护**——ViGEm 类（DS4Windows / reWASD 等映射工具）虚拟 Xbox 360 手柄的 HID 实例
+  带 `&IG_` 标记、永远 100%「充电中」，当系统里微软手柄 VID 下只有这类虚拟实例时不报
 - Pulsar / ATK / VXE / Hitscan 无线鼠标走 HID 协议（帧格式 0x08 + 0x04）
 - **JM 固件家族三连**（共用 `00 00 02 02 00 83` feature 交换，`jm.rs`）：
   - **WLmouse**（Beast X / Max / Mini Pro）：feature 请求 + 心跳输入报告回落；静默接收器每 5 轮才全量搜索一次（上游 #62）
@@ -61,7 +69,7 @@ Python 版仍在仓库根目录，未改动，可继续使用。
 - 电量历史同文件落盘：只记变化，每设备保留最近 120 点；有历史变化的行在电量条右侧
   画**迷你历史曲线**（最近 16 点降采样，红/琥珀/蓝按电量着色）
 - 托盘菜单可开关「开机自启」（HKCU Run，无需提权）
-- 每 2 秒轮询一次；对从不应答的 HID 通道自动退避，稳态一轮约 8 ms
+- 轮询间隔可配置（默认 2 秒）；对从不应答的 HID 通道自动退避，稳态一轮约 8 ms
 
 ## 运行
 
@@ -79,6 +87,7 @@ cargo build --release
 | `--preview` | 正常轮询，但启动即展开浮窗显示真实设备（看真数据下的布局） |
 | `--demo` | 用示例数据预览浮窗布局（四行，含低电量、休眠灰显、粗档位） |
 | `--about` | 只打开「关于」对话框（验证 `AboutSlint` 署名渲染） |
+| `--settings-preview` | 只打开「设置」窗口（示例值，不碰真实配置） |
 | `--bench` | 打印从启动到托盘图标就绪的耗时 |
 
 界面截图见 `preview/`。
@@ -109,13 +118,16 @@ src/nzxt.rs        NZXT Lift Elite：CAM 抓包遥测帧，双 id 一图标，�
 src/audeze.rs      Audeze Maxwell：滚动缓冲标记扫描、单包快问/全序列回落、线缆=充电
 src/steelseries.rs SteelSeries：Nova/GameBuds b0 交换、Rival/Aerox 鼠标、老 Arctis 经典交换
 src/jbl.rs        JBL Quantum 910：常驻读线程收耳机主动上报（无请求帧）
-src/store.rs      重命名 + 电量历史持久化（%APPDATA%\HaloBattery\store.txt，纯文本）
+src/store.rs      重命名 + 电量历史持久化（%APPDATA%\HaloBattery\store.txt，纯文本）；
+                  剩余使用时间：历史掉电斜率外推（当前放电段线性回归到 0）
+src/settings.rs   用户设置持久化（%APPDATA%\HaloBattery\settings.txt）：刷新间隔、低电量提醒
+src/toast.rs      低电量 Windows Toast：HKCU 注册 AppUserModelId，无打包免快捷方式
 src/trayicon.rs   托盘图标软件绘制：电量条随最紧要设备变化
 src/autostart.rs  开机自启：HKCU Run 键，per-user 无需提权
 src/hid.rs        HID 枚举与重叠 IO 读写（带真实超时，路径里直接解析 vid/pid）
 src/pulsar.rs     Pulsar 协议：17 字节帧、0x55 校验、静默退避
 src/main.rs       托盘、浮窗定位、DWM 圆角、失焦隐藏、轮询线程
-ui/app.slint      Fluent 浮窗 + 关于窗口 + 托盘菜单
+ui/app.slint      Fluent 浮窗 + 设置窗口 + 关于窗口 + 托盘菜单
 tools/shot.py     PrintWindow 抓窗口成 PNG（脚本本身要先声明 DPI 感知）
 ```
 
@@ -140,7 +152,7 @@ tools/shot.py     PrintWindow 抓窗口成 PNG（脚本本身要先声明 DPI �
 刚显示时返回 1.0。任一取值偏小，夹取就会放行一个越界的 y，窗口下半截落到屏幕外
 ——DWM 不绘制屏幕外部分，看起来就是「界面被截断」。
 
-## 与 Python 版的差异（v0.12 范围）
+## 与 Python 版的差异（v0.13 范围）
 
 已移植：蓝牙、**Logitech HID++ 2.0 + 1.0**、**Razer feature report 协议**
 （鼠标 / 键盘 / HyperSpeed 接收器；BlackShark V2 Pro 2020 走专属线缆协议、
@@ -174,7 +186,9 @@ Pulsar 系鼠标、多设备同框、休眠灰显、粗档位显示、失焦隐�
 **托盘图标随电量变化**（软件绘制电量条，取在线设备里的最低非充电电量，
 全在充电时取最低充电电量，无设备时灰色）、**开机自启**（托盘菜单开关，HKCU Run）、
 **重命名设备**（行内编辑，持久化）、**电量历史落盘 + 迷你曲线**（只记变化，
-每设备 120 点；行内渲染最近 16 点降采样柱状图）。
+每设备 120 点；行内渲染最近 16 点降采样柱状图）、**剩余使用时间**（掉电斜率
+估算，Rust 版独有）、**设置界面**（刷新间隔 + 低电量 Toast 提醒，v0.13）、
+**虚拟手柄防护**（ViGEm 类虚拟 Xbox 手柄不报，Rust 版独有）。
 
 Razer 移植保留了 Python 版踩坑换来的两个细节：RGB 软件（Synapse/Chroma）
 与电量读取共用集合时，「成功状态 + 类别不匹配」的外占包要继续读并重发；
@@ -185,7 +199,7 @@ Razer 移植保留了 Python 版踩坑换来的两个细节：RGB 软件（Synap
 Logitech Centurion、BlackShark 2020 / Barracuda 子协议等其余约 9 个
 厂商/子协议，见 `providers/__init__.py` 的清单。
 
-其它暂缺：设置界面。
+其它暂缺：检查更新、隐藏设备、诊断界面、蓝牙全报告模式开关（PS 手柄）。
 
 ## 许可证
 

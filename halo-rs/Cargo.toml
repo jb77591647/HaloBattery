@@ -1,6 +1,6 @@
 [package]
 name = "halo-battery"
-version = "0.12.0"
+version = "0.13.0"
 edition = "2021"
 build = "build.rs"
 
@@ -35,6 +35,8 @@ windows = { version = "0.62", features = [
     "Devices_Power",
     "System_Power",
     "Win32_System_WinRT",
+    "UI_Notifications",
+    "Data_Xml_Dom",
 ] }
 
 [build-dependencies]
