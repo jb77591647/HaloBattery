@@ -33,6 +33,10 @@ Python 版仍在仓库根目录，未改动，可继续使用。
 - **Nintendo Switch**：Pro Controller / Joy-Con 蓝牙——先监听 0x30/0x31 完整报告，未切换则发一条
   只读的 0x02 子命令（中性震动数据，不会振动），从报告头 byte 2 的高半字节读电量档位（0..8 档）；
   USB 不读（线缆上即充电）
+- **Xbox / XInput**：XInput 4 槽位粗档位（空/低/中/满 → 5/20/55/100%）+ **Windows.Gaming.Input**
+  真实百分比（Rust 直调 WinRT，无 PowerShell 子进程）；第三方 Xbox 协议手柄（如 GameSir 接收器
+  XInput 报 disconnected）由 WGI 兜底；蓝牙连接回落粗档位（WGI 蓝牙电量不可信，#97/#108），
+  数量不配对时弃用 WGI 结果（Python 版的配对规则原样保留）；线缆上手柄保留上次无线读数
 - Pulsar / ATK / VXE / Hitscan 无线鼠标走 HID 协议（帧格式 0x08 + 0x04）
 - 每行设备悬停出「改名」，改名持久化到 `%APPDATA%\HaloBattery\store.txt`
 - 电量历史同文件落盘：只记变化，每设备保留最近 120 点；有历史变化的行在电量条右侧
@@ -75,6 +79,7 @@ src/keychron.rs   Keychron Ultra-Link 8K / M5：B3 06 feature report 交换
 src/eightbitdo.rs 8BitDo D-input 手柄：被动监听增强报告，绝不切模式
 src/playstation.rs PS4/PS5 手柄：USB 直读输入报告、蓝牙只监听、双连接合并
 src/nintendo.rs    Switch Pro/Joy-Con：0x02 子命令读报告头电量档位，蓝牙限定
+src/xinput.rs      Xbox/XInput：4 槽位粗档位 + Windows.Gaming.Input 真实百分比（直调 WinRT）
 src/steelseries.rs SteelSeries：Nova/GameBuds b0 交换、Rival/Aerox 鼠标、老 Arctis 经典交换
 src/jbl.rs        JBL Quantum 910：常驻读线程收耳机主动上报（无请求帧）
 src/store.rs      重命名 + 电量历史持久化（%APPDATA%\HaloBattery\store.txt，纯文本）
@@ -108,7 +113,7 @@ tools/shot.py     PrintWindow 抓窗口成 PNG（脚本本身要先声明 DPI �
 刚显示时返回 1.0。任一取值偏小，夹取就会放行一个越界的 y，窗口下半截落到屏幕外
 ——DWM 不绘制屏幕外部分，看起来就是「界面被截断」。
 
-## 与 Python 版的差异（v0.8 范围）
+## 与 Python 版的差异（v0.9 范围）
 
 已移植：蓝牙、**Logitech HID++ 2.0 + 1.0**、**Razer feature report 协议**
 （鼠标 / 键盘 / HyperSpeed 接收器；BlackShark V2 Pro 2020 走专属线缆协议、
@@ -126,7 +131,10 @@ Barracuda Pro 接收器走 PA 协议，这两个子协议未移植，对应 PID 
 USB 直读 + 触发 feature report、蓝牙只监听、线缆+蓝牙双连接合并、DS4 适配器
 空读数识别；Python 版的「蓝牙全报告模式」开关未移植——设置界面还没做）、
 **Nintendo Switch**（Pro Controller / Joy-Con 蓝牙：监听 0x30/0x31、未切换发
-只读 0x02 子命令、断联后保留 300 s 上次读数；USB 不读），
+只读 0x02 子命令、断联后保留 300 s 上次读数；USB 不读）、
+**Xbox / XInput**（XInput 粗档位 + Windows.Gaming.Input 真实百分比——Rust 直调
+WinRT，替代 Python 版的 PowerShell 子进程方案，无子进程开销；蓝牙回落粗档位、
+WGI 配对规则、线缆保留上次无线读数等上游细节保留），
 Pulsar 系鼠标、多设备同框、休眠灰显、粗档位显示、失焦隐藏、单实例、
 **托盘图标随电量变化**（软件绘制电量条，取在线设备里的最低非充电电量，
 全在充电时取最低充电电量，无设备时灰色）、**开机自启**（托盘菜单开关，HKCU Run）、
@@ -138,8 +146,9 @@ Razer 移植保留了 Python 版踩坑换来的两个细节：RGB 软件（Synap
 键盘只在特定接口上应答，工作 (接口, 事务 id) 对缓存、拒绝 feature report
 的接口冷处理 5 分钟。
 
-**尚未移植**：Xbox / XInput（含 Windows.Gaming.Input 蓝牙去重）、Steam Deck、
-NZXT 等其余约 18 个厂商协议，见 `providers/__init__.py` 的清单。
+**尚未移植**：Steam Deck、NZXT 等其余约 17 个厂商协议，见
+`providers/__init__.py` 的清单；Python 版 XInput 的「蓝牙路径判 vendor 全蓝牙」
+细化规则只保留了核心部分。
 
 其它暂缺：设置界面。
 
