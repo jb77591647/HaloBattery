@@ -43,6 +43,7 @@ LEVEL_INDEX = 1
 # reader thread keeps it open and listens all the time; poll() only takes what it heard and
 # never waits, so it does not hold up the other devices.
 READ_TIMEOUT_MS = 250       # one read() of the reader thread; only sets how fast it can stop
+OPEN_TIMEOUT = 1.0          # how long a poll waits for a new reader to reach open_path
 # scripts/probe.bat polls once: there the first poll still listens this long, as it always did
 PROBE_LISTEN_S = 10.0
 
@@ -74,11 +75,21 @@ class _Reader:
         self._reports = 0
         self.heard = threading.Event()       # a level arrived and was not taken yet
         self._stop = threading.Event()
+        self._opened = threading.Event()     # the thread reached open_path (ok or not)
+        self._done = threading.Event()       # the thread is finished: retry with a new one
         self.thread = threading.Thread(target=self._run, name="jbl-reader", daemon=True)
         self.thread.start()
 
     def alive(self) -> bool:
-        return self.thread.is_alive()
+        # `_done` rather than thread.is_alive(): the thread sets it before the poll can
+        # see that it is over, so a reader that failed to open is replaced at once
+        return not self._done.is_set()
+
+    def wait_opened(self, timeout: float) -> bool:
+        """Wait until the reader has tried to open the collection. Called before the
+        first take(), so the "open failed" line is there when the first poll reads it:
+        the thread may not have run at all yet when it is started."""
+        return self._opened.wait(timeout)
 
     def stop(self) -> None:
         self._stop.set()        # the thread sees it after its current read() and closes
@@ -99,8 +110,16 @@ class _Reader:
         try:
             dev.open_path(self.path)
         except (OSError, IOError) as e:
+            # the poll that made this reader reports this line (see wait_opened); the
+            # thread then ends, and the next poll makes a new reader and tries again.
+            # `_done` goes first, so the poll that waited for `_opened` cannot see this
+            # reader as still alive and keep it for the next poll (that would drop the
+            # line: it was taken once already - the flaky "open failed" diagnostics)
             self._note(f"  open: {e}")
+            self._done.set()
+            self._opened.set()
             return
+        self._opened.set()
         try:
             while not self._stop.is_set():
                 r = dev.read(64, READ_TIMEOUT_MS)
@@ -115,6 +134,7 @@ class _Reader:
                 dev.close()
             except Exception:
                 pass
+            self._done.set()
 
     def _handle(self, r) -> None:
         self._reports += 1
@@ -164,10 +184,16 @@ class JblProvider(Provider):
     def _listen(self, path: bytes) -> Optional[int]:
         """Whatever the headset has sent since the last poll, without waiting for it."""
         reader = self._readers.get(path)
-        if reader is None:
+        fresh = reader is None
+        if fresh:
             reader = self._readers[path] = _Reader(path)
             if self._listen_first:
                 reader.heard.wait(self._listen_first)
+        if fresh:
+            # A new thread may not have run at all yet: wait for it to reach open_path,
+            # so a failed open is in this poll's diagnostics instead of the next one's
+            # (the reader that made it is already replaced by then).
+            reader.wait_opened(OPEN_TIMEOUT)
         level, on, lines = reader.take()
         self._diag += lines
         if on is not None:

@@ -59,7 +59,11 @@ SCROLL_EASE = 0.25            # each 1/60 s moves this part of the way left to t
 SCROLL_FRAME_MS = 7           # ~144 frames a second while gliding (with a 1 ms timer)
 FRAME_60 = 1000 / 60
 
-TEXT_FONTS = flyout.TEXT_FONTS
+# The window follows the same font the menu uses: the system UI font (TkDefaultFont,
+# which is Microsoft YaHei UI on a Chinese Windows, so Chinese has real glyphs). The
+# Segoe families are asked for first and only used when they are installed; otherwise
+# the system font carries the text, in bold where a heavier weight is wanted.
+TEXT_FONTS = ("Microsoft YaHei UI", "Segoe UI Variable Text", "Segoe UI")
 SEMIBOLD_TEXT = ("Segoe UI Variable Text Semibold", "Segoe UI Semibold")
 SEMIBOLD_DISPLAY = ("Segoe UI Variable Display Semib", "Segoe UI Variable Display Semibold",
                     "Segoe UI Semibold")
@@ -282,19 +286,23 @@ def visible_blocks(blocks: List[Tuple[str, str]]) -> List[Tuple[str, str]]:
     return blocks
 
 
+_MONTHS = ("1 月", "2 月", "3 月", "4 月", "5 月", "6 月",
+           "7 月", "8 月", "9 月", "10 月", "11 月", "12 月")
+
+
 def nice_date(iso: str) -> str:
-    """'2026-10-05' -> '5 October 2026'; anything else -> ''."""
+    """'2026-10-05' -> '2026 年 10 月 5 日'; anything else -> ''."""
     try:
         d = datetime.date.fromisoformat((iso or "")[:10])
     except ValueError:
         return ""
-    return f"{d.day} {d.strftime('%B')} {d.year}"
+    return f"{d.year} 年 {_MONTHS[d.month - 1]} {d.day} 日"
 
 
 def subtitle(from_version: str, date: str) -> str:
     parts = []
     if from_version:
-        parts.append(f"Updated from {from_version}")
+        parts.append(f"从 {from_version} 更新")
     when = nice_date(date)
     if when:
         parts.append(when)
@@ -505,14 +513,20 @@ class WhatsNewWindow:
 
         def font(names, size, bold=False):
             fam = next((f for f in names if f in fams), None)
-            if fam is None:                  # no semibold family here: the text font in bold
+            if fam is None:
+                # No semibold family here: the text font, in bold. TEXT_FONTS itself
+                # falls back to the system font, which is never italic.
                 fam = next((f for f in TEXT_FONTS if f in fams), "TkDefaultFont")
-                bold = bold or names is not TEXT_FONTS
+                bold = True
             if fam == "TkDefaultFont":
+                # TkDefaultFont is the system UI font at the size Windows asks for, so
+                # it is copied rather than described by a family name.
                 f = tkf.nametofont("TkDefaultFont").copy()
-                f.configure(size=-px(size), weight="bold" if bold else "normal")
+                f.configure(size=-px(size), weight="bold" if bold else "normal",
+                            slant="roman")
                 return f
-            return tkf.Font(root, family=fam, size=-px(size), weight="bold" if bold else "normal")
+            return tkf.Font(root, family=fam, size=-px(size), weight="bold" if bold else "normal",
+                            slant="roman")
 
         self.f_title = font(SEMIBOLD_DISPLAY, TITLE_PX)
         self.f_eyebrow = font(SEMIBOLD_TEXT, EYEBROW_PX)
@@ -527,8 +541,7 @@ class WhatsNewWindow:
         self.version, self.from_version, self.date = version, from_version, date
         self.blocks = visible_blocks(parse_notes(notes_md))
         if not self.blocks:
-            self.blocks = [("para", "The release notes could not be loaded. "
-                                    "They are on the release page.")]
+            self.blocks = [("para", "无法加载更新说明，可以到发布页面查看。")]
         self.hover: Optional[str] = None       # "close" / "link" / "button"
         self.pressed: Optional[str] = None     # the part the mouse went down on
         self.thumb_drag: Optional[Tuple[int, int]] = None   # (y at the press, scroll then)
@@ -593,7 +606,7 @@ class WhatsNewWindow:
         sub = subtitle(self.from_version, self.date)
         header_h = eyebrow_h + title_h + (label_h if sub else 0)
         y = top
-        cv.create_text(x_text, y, text="What's new", font=self.f_eyebrow, fill=c["link"], anchor="nw",
+        cv.create_text(x_text, y, text="更新内容", font=self.f_eyebrow, fill=c["link"], anchor="nw",
                        tags="accent")
         y += eyebrow_h
         cv.create_text(x_text, y - px(2), text=f"Halo Battery {self.version}", font=self.f_title,
@@ -618,7 +631,7 @@ class WhatsNewWindow:
         cv.create_window(px(PAD), y, window=self.body, anchor="nw")
         y += self.body_h + px(FOOTER_GAP)
         # footer: the link on the left, the button on the right
-        bw = self.f_button.measure("Got it") + 2 * px(BUTTON_PAD_X)
+        bw = self.f_button.measure("知道了") + 2 * px(BUTTON_PAD_X)
         bh = px(BUTTON_H)
         self.button_box = (self.w - px(PAD) - bw, y, self.w - px(PAD), y + bh)
         self._make_buttons()
@@ -731,9 +744,9 @@ class WhatsNewWindow:
                                                      fill), True)
         shift = px(1) if down else 0
         tx, ty = (bx0 + bx1) // 2, (by0 + by1) // 2 + shift
-        cv.create_text(tx, ty + px(1), text="Got it", font=self.f_button,
+        cv.create_text(tx, ty + px(1), text="知道了", font=self.f_button,
                        fill=c["emboss_down"] if down else c["emboss"], anchor="center", tags="chrome")
-        cv.create_text(tx, ty, text="Got it", font=self.f_button,
+        cv.create_text(tx, ty, text="知道了", font=self.f_button,
                        fill=c["on_accent_down"] if down else c["on_accent"],
                        anchor="center", tags="chrome")
         self._thumb = self._track = None         # redrawn below

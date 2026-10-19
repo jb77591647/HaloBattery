@@ -130,7 +130,7 @@ except ImportError:
 import pystray  # noqa: E402
 from pystray import Menu, MenuItem as Item  # noqa: E402
 
-from halo import flyout, history, icons, updates, whatsnew, winevents  # noqa: E402
+from halo import devices, flyout, history, i18n, icons, updates, whatsnew, winevents  # noqa: E402
 from providers import hidlist  # noqa: E402
 from providers import (AmInfinityProvider, AstroProvider, AsusProvider,  # noqa: E402
                        AudezeProvider, BarracudaProvider, BluetoothProvider, CorsairProvider, DeviceStatus,
@@ -353,25 +353,25 @@ def running_from_temp() -> bool:
 
 # The texts of the app's notifications.
 def low_battery_text(name: str, level: Optional[int], approx: bool) -> str:
-    left = "battery is low" if approx else f"{level}% left"
-    return f"{name}: {left}. Time to charge."
+    return i18n.low_battery(name, level, approx)
 
 
 def fully_charged_text(name: str) -> str:
-    return f"{name} is fully charged."
+    return i18n.fully_charged(name)
 
 
 def update_text(latest: str, install: bool = True) -> str:
-    action = f"Update to v{latest}" if install else f"Download v{latest}…"
-    return (f"Version {latest} is available. Right-click a battery icon "
-            f"and choose \"{action}\".")
+    action = update_item_text(latest, install)
+    return i18n.update_available(latest, action)
 
 
 def update_item_text(latest: str, install: bool, progress: Optional[int] = None) -> str:
     """The menu item for a newer release: what it does now."""
     if progress is not None:
-        return f"Downloading v{latest}… {progress}%"
-    return f"Update to v{latest}" if install else f"Download v{latest}…"
+        return i18n.format_tr("Downloading v{v}… {p}%", v=latest, p=progress)
+    if install:
+        return i18n.format_tr("Update to v{v}", v=latest)
+    return i18n.format_tr("Download v{v}…", v=latest)
 
 
 # Windows titles a notification with the app that sent it. Without an id of its own the
@@ -423,9 +423,9 @@ def set_app_id() -> None:
         log.warning("app id: %s", e)
 
 
-TEMP_AUTOSTART_TEXT = ("Halo Battery is running from a temporary folder (straight from the ZIP). "
-                       "Extract the ZIP to a folder of its own, run HaloBattery.exe from there, "
-                       "then turn on Start with Windows.")
+TEMP_AUTOSTART_TEXT = ("Halo Battery 正在临时文件夹中运行（直接从 ZIP 解压运行）。"
+                       "请把 ZIP 解压到独立文件夹，从那里运行 HaloBattery.exe，"
+                       "再开启开机自启动。")
 
 
 def autostart_enabled() -> bool:
@@ -526,6 +526,10 @@ INPUT_WAKE_GAP = 5          # s between input-driven re-reads of a greyed (aslee
                             # device: the first input re-reads it at once, and while
                             # input keeps coming (touchpad, typing) a poll every few
                             # seconds still sees the device wake (see wait_next, #87)
+FAST_BT_INTERVAL = 2        # s between the native Bluetooth reads (providers/btwin.py:
+                            # ~4 ms each), so a headset switched on shows up at once
+DEVICES_WINDOW_INTERVAL = 5 # s between polls while the devices window is open: it
+                            # redraws from the last poll, so the poll has to keep up
 
 
 def fullscreen_app_running() -> bool:
@@ -680,6 +684,7 @@ def badge_for(st: DeviceStatus) -> str:
 
 
 # the pictograms a user can pick for one device ("Icon" in its menu); "" = automatic
+# The labels are translated in halo/i18n.py (pictogram()); the keys stay English
 PICTOGRAM_CHOICES = (("", "Automatic"), ("mouse", "Mouse"), ("keyboard", "Keyboard"),
                      ("headset", "Headset"), ("gamepad", "Controller"), ("bluetooth", "Bluetooth"))
 
@@ -735,6 +740,16 @@ def device_family(name: str) -> str:
     """
     words = "".join(c if c.isalnum() else " " for c in (name or "").lower()).split()
     return " ".join(w for w in words if w not in _TRANSPORT_WORDS)
+
+
+def _bt_signature(states: List[DeviceStatus]) -> tuple:
+    """What a Bluetooth reading says, for "did anything change?" between the
+    natively read levels (every couple of seconds) and the last snapshot.
+
+    Only the device and its reading take part: the name comes from the same
+    Windows node either way, and a name difference must not make the app think
+    the devices changed on every read."""
+    return tuple(sorted((s.key, s.level, s.online) for s in states))
 
 
 def drop_bluetooth_duplicates(results: List[DeviceStatus],
@@ -887,7 +902,7 @@ def ask_name(current: str) -> Optional[str]:
     script = ("[Console]::OutputEncoding = [Text.Encoding]::UTF8; "
               "Add-Type -AssemblyName Microsoft.VisualBasic; "
               "[Microsoft.VisualBasic.Interaction]::InputBox("
-              "'New name for this device:', 'Halo Battery - Rename', $env:HALO_BATTERY_NAME)")
+              "'请输入这个设备的新名称：', 'Halo Battery - 重命名', $env:HALO_BATTERY_NAME)")
     try:
         res = subprocess.run(
             ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
@@ -909,7 +924,18 @@ ICON_READY_TIMEOUT = 5.0
 
 
 class DeviceIcon:
-    """A separate tray icon for one device."""
+    """The tray icon for one device - though only one is in the tray at a time; the
+    other devices are listed in the one menu, above its items."""
+
+    # Declared on the class as well as set in __init__: a test may build an icon
+    # without running __init__, and _apply_visibility() must still find them.
+    # Only one tray icon is shown at a time ("tray only shows one icon"): the icon of
+    # the selected device, or the idle icon. A non-selected device is still read and
+    # alerted, it just shares the one icon. `shown` is what was last set on the
+    # pystray icon, so a show before the icon's own window exists is never lost.
+    active = False
+    shown = False
+    ready: Optional[threading.Event] = None   # set once the icon's window exists
 
     def __init__(self, app: "App", key: str):
         self.app = app
@@ -918,6 +944,8 @@ class DeviceIcon:
         self.frames: Optional[list] = None      # "breathing" frames while charging
         self._state = None                      # to avoid redrawing when nothing changed
         self._images: Dict[tuple, object] = {}  # state -> image or frames, per colour
+        self.active = True
+        self.shown = False
         self.icon = tray_icon(key, f"{APP_NAME}_{abs(hash(key))}",
                               icons.render(None, False, False, light_taskbar=app.light_taskbar),
                               APP_TITLE, app.build_menu(self))
@@ -928,6 +956,8 @@ class DeviceIcon:
         self.thread = threading.Thread(target=self.icon.run, args=(lambda icon: self.ready.set(),),
                                        daemon=True)
         self.thread.start()
+        self.shown = getattr(self.icon, "visible", True)   # an icon is in the tray at once
+        self.hide()                  # the selected device (or the idle icon) shows it
 
     def update(self, st: DeviceStatus) -> None:
         with self.app.lock:
@@ -963,12 +993,30 @@ class DeviceIcon:
                 self.icon.update_menu()
             except Exception:
                 pass
-        ready = getattr(self, "ready", None)
-        if not self.icon.visible and (ready is None or ready.wait(ICON_READY_TIMEOUT)):
-            try:
-                self.icon.visible = True
-            except Exception:
-                pass
+        self._apply_visibility()
+
+    def _apply_visibility(self) -> None:
+        """Show this icon only while this device is the selected one (and the idle icon
+        is not showing). Right after it was first created, `shown` is already the
+        drawable state, so the icon is never shown by pystray's own start-up."""
+        want = self.active and self.app.show_idle_icon is None
+        if want != self.shown:
+            self.shown = want
+            ready = getattr(self, "ready", None)
+            if ready is None or ready.wait(ICON_READY_TIMEOUT):
+                try:
+                    self.icon.visible = want
+                except Exception:
+                    pass
+
+    def set_active(self, active: bool) -> None:
+        """Become (or stop being) the device whose icon sits in the tray."""
+        self.active = active
+        self._apply_visibility()
+
+    def hide(self) -> None:
+        """Take the icon out of the tray; the device keeps being read."""
+        self.set_active(False)
 
     def _art(self, state: tuple):
         """The image (or the charging frames) for a state. Only the colour in use is
@@ -1043,6 +1091,15 @@ class WakeEvent(threading.Event):
 
 
 class App:
+    # One tray icon for the whole app: the icon of `selected` (a device key), or the
+    # idle icon. `show_idle_icon` is None when a device's icon is the one in the tray,
+    # True while the idle icon stands in for it (none selected yet, the selected
+    # device went away, or no device at all). All devices stay in one menu, above the
+    # items, so several devices never mean several tray icons.
+    # Declared on the class too: a test may build an App without running __init__.
+    selected: Optional[str] = None
+    show_idle_icon: Optional[bool] = None
+
     def __init__(self):
         self.config_existed = os.path.exists(CONFIG_PATH)   # not a first start
         self.cfg = load_config()
@@ -1060,6 +1117,8 @@ class App:
         self.icons: Dict[str, DeviceIcon] = {}
         self.started = time.monotonic()
         self.placeholder: Optional[pystray.Icon] = None
+        self.selected: Optional[str] = None
+        self.show_idle_icon: Optional[bool] = None
         self.lock = threading.RLock()
         self._bt_dup_logged: Set[str] = set()   # Bluetooth copies already reported
         self.wake = WakeEvent()
@@ -1095,11 +1154,13 @@ class App:
             if owner and owner.status:
                 return self.display_name(owner.status) or owner.status.name
             hidden = len(self._settings_map("hidden"))
-            return f"No devices shown ({hidden} hidden)" if hidden else "No devices found"
+            if hidden:
+                return i18n.format_tr("No devices shown ({n} hidden)", n=hidden)
+            return i18n.tr("No devices found")
 
         def header_detail():
             if owner and owner.status:
-                return device_state(owner.status, self.time_left_text(owner.status))
+                return i18n.state(device_state(owner.status, self.time_left_text(owner.status)))
             return ""
 
         def set_interval(sec):
@@ -1142,17 +1203,20 @@ class App:
         def toggle_autostart(icon, item):
             try:
                 if not set_autostart(not autostart_enabled()):
-                    icon.notify(TEMP_AUTOSTART_TEXT, "Start with Windows")
+                    icon.notify(TEMP_AUTOSTART_TEXT, i18n.tr("Start with Windows"))
             except OSError as e:
                 log.warning("autostart: %s", e)
 
-        intervals = [(15, "15 s"), (30, "30 s"), (60, "1 min"), (120, "2 min"), (300, "5 min")]
-        themes = [("auto", "Automatic"), ("white", "White"), ("black", "Black")]
-        lows = [(0, "Off"), (5, "5%"), (10, "10%"), (15, "15%"), (20, "20%"), (25, "25%"), (30, "30%")]
+        intervals = [(15, i18n.tr("15 s")), (30, i18n.tr("30 s")), (60, i18n.tr("1 min")),
+                     (120, i18n.tr("2 min")), (300, i18n.tr("5 min"))]
+        themes = [("auto", i18n.tr("Automatic")), ("white", i18n.tr("White")),
+                  ("black", i18n.tr("Black"))]
+        lows = [(0, i18n.tr("Off")), (5, "5%"), (10, "10%"), (15, "15%"), (20, "20%"),
+                (25, "25%"), (30, "30%")]
 
         def update_text(_item):
             if not self.update:
-                return "Download update…"
+                return i18n.tr("Download update…")
             return update_item_text(self.update.version, getattr(self, "install_ok", False),
                                     getattr(self, "update_progress", None))
 
@@ -1180,7 +1244,9 @@ class App:
 
         def default_low_text(_item):
             low = self.cfg["low"]
-            return f"Default ({low}%)" if low else "Default (off)"
+            if not low:
+                return i18n.tr("Default (off)")
+            return i18n.format_tr("Default ({n}%)", n=low)
 
         def provider_on(name):
             return lambda _item: name not in self.disabled_providers()
@@ -1188,91 +1254,255 @@ class App:
         def flip_provider(name):
             return lambda icon, item: self.toggle_provider(name)
 
-        def provider_items():
-            for name, label in sorted(PROVIDER_LABELS.items(), key=lambda kv: kv[1].lower()):
-                yield Item(label, flip_provider(name), checked=provider_on(name))
-
         def hidden_items():
             # built each time the menu opens, so it always shows the current list
             hidden = self._settings_map("hidden")
             for key, name in sorted(hidden.items(), key=lambda kv: str(kv[1]).lower()):
-                yield Item(f"Show {name}", show_again(key))
+                yield Item(i18n.format_tr("Show {name}", name=name), show_again(key))
 
-        # items for the device of this icon only (the "no devices" icon has none)
+        def provider_items():
+            for name, label in sorted(PROVIDER_LABELS.items(),
+                                      key=lambda kv: i18n.provider(kv[1]).lower()):
+                yield Item(i18n.provider(label), flip_provider(name), checked=provider_on(name))
+
+        def device_switch(key):
+            # pystray accepts only actions with 0-2 parameters, so no "k=key" default here
+            return lambda icon, item: self.select_device(key)
+
+        def pick_device(key):
+            def _f():
+                self.select_device(key)
+            return _f
+
+        def rename_device(key):
+            # a header entry's pencil is called with the tray icon
+            return lambda icon, k=key: self.rename(self.icons.get(k))
+
+        def header_entries():
+            """Every device in the box at the top of the menu: its name and its level,
+            one under the other. The tray shows only one icon, so this is where the
+            other devices are seen; picking a line puts that device's icon in the tray
+            and its pencil renames it. With no device, the box says so."""
+            out = []
+            for key in sorted(self.icons, key=self.device_sort_key):
+                ic = self.icons.get(key)
+                if ic is None or ic.status is None:
+                    continue
+                st = ic.status
+                out.append(flyout.HeaderEntry(
+                    self.display_name(st) or st.name,
+                    i18n.state(device_state(st, self.time_left_text(st))),
+                    action=pick_device(key),
+                    edit=rename_device(key),
+                    current=(key == self.selected)))
+            if not out:
+                out.append(flyout.HeaderEntry(header_title(), header_detail()))
+            return out
+
+        def device_lines():
+            """The classic menu has no header list, so it gets one line per device:
+            "name: level, state". The flyout shows the same devices in its header."""
+            for key in sorted(self.icons, key=self.device_sort_key):
+                ic = self.icons.get(key)
+                if ic is None or ic.status is None:
+                    continue
+                title = i18n.state(describe(ic.status, self.display_name(ic.status),
+                                            self.time_left_text(ic.status)))
+                # a radio check marks the device whose icon is in the tray
+                yield flyout.classic_only(
+                    Item(title, device_switch(key),
+                         checked=lambda it, k=key: self.selected == k, radio=True))
+
         device_items = [
             # the flyout has the pencil next to the name instead
-            flyout.classic_only(Item("Rename…", lambda i, it: self.rename(owner))),
-            Item("Reset name", lambda i, it: self.reset_name(owner), visible=renamed),
-            Item("Icon", Menu(*[Item(label, pick(value), checked=picked(value), radio=True)
-                                for value, label in PICTOGRAM_CHOICES])),
-            Item("Low battery alert at", Menu(
+            flyout.classic_only(Item(i18n.tr("Rename…"), lambda i, it: self.rename(owner))),
+            Item(i18n.tr("Reset name"), lambda i, it: self.reset_name(owner), visible=renamed),
+            Item(i18n.tr("Icon"), Menu(*[Item(i18n.pictogram(label), pick(value), checked=picked(value), radio=True)
+                                         for value, label in PICTOGRAM_CHOICES])),
+            Item(i18n.tr("Low battery alert at"), Menu(
                 Item(default_low_text, pick_device_low(None), checked=device_low_picked(None), radio=True),
                 *[Item(t, pick_device_low(p), checked=device_low_picked(p), radio=True)
                   for p, t in lows])),
-            Item("Hide this device", lambda i, it: self.hide(owner)),
-        ] if owner is not None else []
-
-        # all settings in one submenu, so the main menu keeps only the things used often
+            Item(i18n.tr("Hide this device"), lambda i, it: self.hide(owner)),
+        ] if owner is not None else []        # all settings in one submenu, so the main menu keeps only the things used often
         preferences = Menu(
             # - / + in the menu; the classic menu shows them as a list to pick from
-            flyout.CounterItem("Poll interval", intervals, lambda: self.cfg["interval"], set_interval),
-            flyout.CounterItem("Low battery alert", lows, lambda: self.cfg["low"], set_low),
-            Item("Alert when fully charged", toggle("full_alert"),
+            flyout.CounterItem(i18n.tr("Poll interval"), intervals, lambda: self.cfg["interval"], set_interval),
+            flyout.CounterItem(i18n.tr("Low battery alert"), lows, lambda: self.cfg["low"], set_low),
+            Item(i18n.tr("Alert when fully charged"), toggle("full_alert"),
                  checked=lambda it: self.cfg.get("full_alert", True)),
-            Item("Estimated time left", toggle("time_left"),
+            Item(i18n.tr("Estimated time left"), toggle("time_left"),
                  checked=lambda it: self.cfg.get("time_left", True)),
-            Item("Quiet while gaming", toggle("quiet_fullscreen"),
+            Item(i18n.tr("Quiet while gaming"), toggle("quiet_fullscreen"),
                  checked=lambda it: self.cfg.get("quiet_fullscreen", True)),
             # for full-screen games, where the notification is not seen (#66)
-            Item("Sound with the low battery alert", toggle("low_sound"),
+            Item(i18n.tr("Sound with the low battery alert"), toggle("low_sound"),
                  checked=lambda it: self.cfg.get("low_sound", False)),
-            Item("Keep disconnected devices until restart", toggle("keep_disconnected"),
+            Item(i18n.tr("Keep disconnected devices until restart"), toggle("keep_disconnected"),
                  checked=lambda it: self.cfg.get("keep_disconnected", False)),
             Menu.SEPARATOR,
-            Item("Windows Bluetooth devices", toggle("bluetooth"),
+            Item(i18n.tr("Windows Bluetooth devices"), toggle("bluetooth"),
                  checked=lambda it: self.cfg["bluetooth"]),
             # off: a PS4 / PS5 controller over Bluetooth shows its level only while Steam or a
             # game has it in the full mode; on: the app switches it, which some games do not
             # survive until the controller is turned off and on (#96)
-            Item("PlayStation full mode (Bluetooth)", toggle("playstation_full_mode"),
+            Item(i18n.tr("PlayStation full mode (Bluetooth)"), toggle("playstation_full_mode"),
                  checked=lambda it: self.cfg.get("playstation_full_mode", False)),
-            Item("Device types", Menu(provider_items)),
-            Item("Device pictogram", toggle("badges"),
+            Item(i18n.tr("Device types"), Menu(provider_items)),
+            Item(i18n.tr("Device pictogram"), toggle("badges"),
                  checked=lambda it: self.cfg["badges"]),
-            Item("Percentage in the icon", toggle("percent_in_icon"),
+            Item(i18n.tr("Percentage in the icon"), toggle("percent_in_icon"),
                  checked=lambda it: self.cfg.get("percent_in_icon", False)),
-            Item("Charging animation", toggle("animation"),
+            Item(i18n.tr("Charging animation"), toggle("animation"),
                  checked=lambda it: self.cfg["animation"]),
-            Item("Icon colour", Menu(*[
+            Item(i18n.tr("Icon colour"), Menu(*[
                 Item(t, set_theme(m), checked=lambda it, m=m: self.cfg.get("icon_theme", "auto") == m, radio=True)
                 for m, t in themes])),
             Menu.SEPARATOR,
-            Item("Status file for other apps", toggle("status_file"),
+            Item(i18n.tr("Status file for other apps"), toggle("status_file"),
                  checked=lambda it: self.cfg.get("status_file", False)),
-            Item("Start with Windows", toggle_autostart,
+            Item(i18n.tr("Start with Windows"), toggle_autostart,
                  checked=lambda it: autostart_enabled()),
-            Item("Check for updates", toggle("update_check"),
+            Item(i18n.tr("Check for updates"), toggle("update_check"),
                  checked=lambda it: self.cfg.get("update_check", True)),
-            Item("Check for updates now", lambda i, it: self.check_update_now()),
+            Item(i18n.tr("Check for updates now"), lambda i, it: self.check_update_now()),
         )
 
         return Menu(
-            flyout.HeaderItem(header_title, header_detail,
-                              edit=(lambda icon: self.rename(owner)) if owner is not None else None),
+            # the box at the top: every device, one under the other (name and level);
+            # each line moves that device's icon to the tray, each pencil renames it
+            flyout.HeaderItem(entries=header_entries),
+            # the classic menu lists the same devices as items above everything else
+            *device_lines(),
+            Menu.SEPARATOR,
             Item(update_text, lambda i, it: self.start_update(),
                  visible=lambda it: self.update is not None),
             *device_items,
             Menu.SEPARATOR,
-            Item("Refresh now", lambda i, it: self.wake.set(), default=True),
-            Item("Preferences", preferences),
-            Item("Hidden devices", Menu(hidden_items),
+            # the icon's default action: a left click (and so a double click) opens the
+            # window with every device; "Refresh now" stays one line below
+            Item(i18n.tr("Wireless devices"), lambda i, it: self.show_devices(), default=True),
+            Item(i18n.tr("Refresh now"), lambda i, it: self.wake.set()),
+            Item(i18n.tr("Preferences"), preferences),
+            Item(i18n.tr("Hidden devices"), Menu(hidden_items),
                  visible=lambda it: bool(self._settings_map("hidden"))),
             Menu.SEPARATOR,
-            Item("Diagnostics…", lambda i, it: self.request_diag()),
-            Item(f"Exit (v{VERSION})", lambda i, it: self.quit()),
+            Item(i18n.format_tr("Diagnostics…"), lambda i, it: self.request_diag()),
+            Item(i18n.format_tr("Exit (v{version})", version=VERSION), lambda i, it: self.quit()),
         )
 
     # ---------------- hide / rename
+    # ---------------- the device window
+    def device_rows(self) -> List["devices.Row"]:
+        """Every device for the window (halo/devices.py): its name, its type and its
+        level, as read now. Read from the tkinter thread while the window is open, so
+        it takes the lock the poll takes."""
+        with self.lock:
+            items = sorted(self.icons.items(), key=lambda kv: self.device_sort_key(kv[0]))
+        rows: List[devices.Row] = []
+        for key, ic in items:
+            st = ic.status
+            if st is None:
+                continue
+            parts = [i18n.device_kind(badge_for(st))]
+            if st.source == "bluetooth" or st.via == "bluetooth":
+                parts.append(i18n.tr("Bluetooth"))
+            if st.charging:
+                parts.append(i18n.tr("Charging"))
+            if not st.online:
+                parts.append(i18n.tr("Asleep"))
+            if st.approx:
+                level = i18n.state(device_state(st))
+            elif st.level is not None:
+                level = f"{st.level}%"
+            else:
+                level = ""
+            low = self.low_for(st)
+            rows.append(devices.Row(
+                name=self.display_name(st) or st.name,
+                detail=" · ".join(parts),
+                level=level,
+                current=(key == self.selected),
+                low=bool(low) and st.level is not None and st.level <= low
+                and not st.charging and st.online))
+        return rows
+
+    def refresh_now(self) -> None:
+        """Read every device now: Bluetooth natively at once (a few ms), the HID
+        devices by waking the poll thread. Called when the devices window opens
+        and by its "refresh" button, so opening it never shows a reading that is
+        a minute old."""
+        self.fast_bt_poll()
+        self.wake.set()
+
+    def show_devices(self) -> None:
+        """The window with every device (name, type, level). It is the tray icon's
+        default action, so a left click - and therefore a double click - opens it.
+        There is one window at most, and it updates itself while it is open."""
+        host = self.flyout
+        if host is None:
+            host = getattr(self, "flyout_dialogs", None) or flyout.FlyoutHost()
+            self.flyout_dialogs = host
+        try:
+            self.refresh_now()             # the numbers on screen are the live ones
+            devices.show(host, self.device_rows, refresh=self.refresh_now)
+        except Exception as e:
+            log.exception("devices: %s", e)
+
+    def device_sort_key(self, key: str):
+        """Devices in the menu: online first, then charging, then by name. So the
+        top line of the menu is the device worth looking at."""
+        ic = self.icons.get(key)
+        st = ic.status if ic is not None else None
+        name = self.display_name(st) if st is not None else key
+        return (0 if st is not None and st.online else 1,
+                0 if st is not None and st.charging else 1,
+                name.lower())
+
+    def select_device(self, key: Optional[str]) -> None:
+        """Put this device's icon in the tray. The other devices keep being read and
+        keep alerting; they are listed in the menu above the items."""
+        with self.lock:
+            if key is not None and key not in self.icons:
+                return
+            log.info("tray icon: %s", key or "idle")
+            self.selected = key
+            self.show_idle_icon = None if key is not None else True
+            for k, ic in self.icons.items():
+                ic.set_active(k == key)
+        if key is None:
+            self.show_placeholder(True)
+        else:
+            self.show_placeholder(False)
+        self.refresh_menus()
+        self.wake.set()
+
+    def _idle_icon_showing(self) -> bool:
+        """True while the idle icon is the one in the tray."""
+        return self.placeholder is not None and bool(getattr(self.placeholder, "visible", False))
+
+    def _pick_shown_device(self) -> None:
+        """The tray shows exactly one icon. The selected device keeps it while it is
+        there; when it goes away (unplugged, hidden, asleep), another device takes the
+        place the idle icon was already standing in; with none left, the idle icon is."""
+        with self.lock:
+            if self.selected in self.icons:
+                for k, ic in self.icons.items():      # someone else may hold the tray
+                    ic.set_active(k == self.selected)
+                return
+            # No device is selected. The idle icon may already be the one in the tray
+            # (no device found yet, or every device went away): a device that comes now
+            # takes the tray from it, so this is not "keep the idle icon".
+            idle = self._idle_icon_showing()
+            self.selected = (min(self.icons, key=self.device_sort_key) if self.icons else None)
+            self.show_idle_icon = None if self.selected is not None else True
+            for k, ic in self.icons.items():
+                ic.set_active(k == self.selected)
+        if self.selected is not None:
+            self.show_placeholder(False)   # the device's icon takes the tray
+        elif not idle:
+            self.show_placeholder(True)    # nothing to show: the idle icon does
+
     def _settings_map(self, key: str) -> Dict[str, str]:
         """cfg["hidden"] or cfg["names"] (device key -> name), or cfg["icons"] (device
         key -> pictogram). A value that is not a dict (a hand-edited or damaged settings
@@ -1303,6 +1533,7 @@ class App:
         if ic is not None:
             # stop the icon from another thread: this runs in the icon's own menu callback
             threading.Thread(target=ic.stop, daemon=True).start()
+        self._pick_shown_device()     # another device takes the tray, or the idle icon does
         self.refresh_menus()
         self.wake.set()           # the next poll shows the "no devices" icon if none is left
 
@@ -1612,19 +1843,24 @@ class App:
     def poll_once(self) -> List[DeviceStatus]:
         results: List[DeviceStatus] = []
         disabled = self.disabled_providers()
-        for p in self.providers:
-            if p.name in disabled:
-                continue          # turned off in Preferences > Device types: not opened at all
-            if isinstance(p, PlayStationProvider):
-                p.switch_bluetooth = bool(self.cfg.get("playstation_full_mode", False))
-            try:
-                found = p.poll()
-            except Exception:
-                log.exception("provider %s", p.name)
-                continue
-            for st in found:
-                self.key_provider[st.key] = p.name
-            results += found
+        # every provider asks for the device list; one snapshot serves the whole round
+        hidlist.begin_round()
+        try:
+            for p in self.providers:
+                if p.name in disabled:
+                    continue          # turned off in Preferences > Device types: not opened at all
+                if isinstance(p, PlayStationProvider):
+                    p.switch_bluetooth = bool(self.cfg.get("playstation_full_mode", False))
+                try:
+                    found = p.poll()
+                except Exception:
+                    log.exception("provider %s", p.name)
+                    continue
+                for st in found:
+                    self.key_provider[st.key] = p.name
+                results += found
+        finally:
+            hidlist.end_round()
         self.hid_results = results
         return self.merge_bluetooth(results)
 
@@ -1658,11 +1894,41 @@ class App:
         self.bt_fresh.set()
         self.wake.bluetooth()
 
+    def fast_bt_poll(self) -> bool:
+        """Read the Bluetooth devices and their levels natively (a few ms).
+
+        True when what is shown changed. False when there is nothing new, or when
+        the native route is not available (then the watcher's snapshots are all
+        there is). Cheap enough to run every couple of seconds, which is the point:
+        the watcher's own snapshot costs ~3.5 s and so cannot run that often.
+        """
+        if not self.cfg["bluetooth"]:
+            return False
+        try:
+            res = self.bt.fast_poll()
+        except Exception:
+            log.exception("bluetooth (native)")
+            return False
+        if res is None:
+            return False
+        if _bt_signature(res) == _bt_signature(self.bt_cache):
+            return False
+        log.info("bluetooth (native): %d device(s) changed", len(res))
+        self._bt_update(res)
+        return True
+
     def bt_loop(self):
         """Separate thread: PowerShell can take a few seconds and must not delay
         the mouse and headset icons. On Windows a long-lived watcher reports
         connects and disconnects within a few seconds; if it cannot run, one-shot
-        polls once a minute are the fallback."""
+        polls once a minute are the fallback.
+
+        The levels are also read natively (providers/btwin.py: the same Windows
+        properties, in about 4 ms instead of PowerShell's ~3.5 s) every couple of
+        seconds. That is what makes a headset that was just switched on, and a
+        level that changes, appear at once rather than at the watcher's next
+        snapshot."""
+        self.fast_bt_poll()                # there at launch, not seven seconds later
         while not self.stop_evt.is_set():
             if self.cfg["bluetooth"] and sys.platform == "win32" and not self.bt_watch_failed:
                 if self.bt_watch is None:
@@ -1671,8 +1937,9 @@ class App:
                     self.bt_watch_failed = True
                     self.bt_watch = None
                     continue
-                self.bt_wake.wait(2)
+                self.bt_wake.wait(FAST_BT_INTERVAL)
                 self.bt_wake.clear()
+                self.fast_bt_poll()
                 continue
             if self.bt_watch is not None:            # Bluetooth turned off in the menu
                 self.bt_watch.stop()
@@ -1747,24 +2014,32 @@ class App:
         for ic in gone:
             ic.stop()
 
-        self.show_placeholder(not self.icons)
+        self._pick_shown_device()
         self.history.save()
 
     def show_placeholder(self, show: bool) -> None:
-        """The "no devices" icon. It is made once and after that only shown or hidden.
+        """The idle icon: what the tray shows while no device's icon is selected
+        (nothing found yet, all devices hidden, or the selected one went away).
+
+        Only one of the app's tray icons is visible at any time - the idle one, or the
+        icon of the selected device. It is made once and after that only shown or hidden.
 
         Stopping it and making a new one each time a device came or went could leave
         a copy in the tray: pystray ignores stop() until the icon's thread has made
         its window, and its default setup can show the icon again after stop() (#38,
         #95). Showing and hiding one icon, after its window exists, has neither problem.
         """
+        if show:
+            # the idle icon is the one icon: every device icon goes, whatever the order
+            for ic in list(self.icons.values()):
+                ic.set_active(False)
         if self.placeholder is None:
             if not show:
                 return
             ready = threading.Event()
             self.placeholder = tray_icon(IDLE_KEY, f"{APP_NAME}_idle",
                                          icons.render(None, False, False, light_taskbar=self.light_taskbar),
-                                         f"{APP_TITLE}: no devices found",
+                                         f"{APP_TITLE}：未发现设备",
                                          self.build_menu(None))
             self.placeholder._hb_flyout = getattr(self, "flyout", None)
             self.placeholder_ready = ready
@@ -1920,6 +2195,10 @@ class App:
             interval = min(interval, 3)   # a new controller has no battery info yet: re-check soon
         if any(self.missing.values()):
             interval = min(interval, 3)   # a device just went missing: confirm quickly instead of in a minute
+        if devices.is_open():
+            # the window redraws from the last poll every 1.5 s: while it is open,
+            # poll often enough that those numbers are live ones
+            interval = min(interval, DEVICES_WINDOW_INTERVAL)
         started = getattr(self, "started", None)
         if started is not None and startup_retry_due(not self.icons, time.monotonic() - started):
             interval = min(interval, STARTUP_RETRY_INTERVAL)   # receivers may still be waking up (#214)
@@ -2040,12 +2319,15 @@ class App:
     def notify(self, icon, key: str, text: str, title: str) -> None:
         """Show a notification now, or hold it until the full-screen app is gone. Only
         the newest one per device and kind is kept, so a long game ends with one
-        "Low battery" per device rather than a pile of them."""
+        "Low battery" per device rather than a pile of them.
+
+        `title` doubles as the kind key (the held queue and flush_held compare it),
+        so it stays English here and is translated only on the way out."""
         if self.quiet():
             self.held[(key, title)] = (text, title)
             log.info("held while full screen: %s", text)
             return
-        icon.notify(text, title)
+        icon.notify(text, i18n.tr(title))
 
     def flush_held(self) -> None:
         """The full-screen app is gone: show what was held, except a low battery alert
@@ -2104,7 +2386,7 @@ class App:
             self.cfg["update_last"] = time.time() - updates.CHECK_EVERY + 3 * 3600
             save_config(self.cfg)
             if manual:
-                self.notify_any(f"Could not check for updates: {e}", f"{APP_TITLE} update")
+                self.notify_any(i18n.update_check_failed(e), i18n.UPDATE_TITLE)
             return
         self.cfg.update(update_last=time.time(), update_latest=rel.version, update_url=rel.url)
         if updates.is_newer(rel.version, VERSION):
@@ -2113,12 +2395,12 @@ class App:
             self.refresh_menus()
             if manual or self.cfg.get("update_notified") != rel.version:
                 self.cfg["update_notified"] = rel.version
-                self.notify_any(update_text(rel.version, self.install_ok), f"{APP_TITLE} update")
+                self.notify_any(update_text(rel.version, self.install_ok), i18n.UPDATE_TITLE)
         else:
             self.update = None
             self.refresh_menus()
             if manual:
-                self.notify_any(f"You have the latest version (v{VERSION}).", f"{APP_TITLE} update")
+                self.notify_any(i18n.update_latest(VERSION), i18n.UPDATE_TITLE)
         save_config(self.cfg)
 
     # ---------------- installing an update
@@ -2141,10 +2423,9 @@ class App:
                 if rel is None or not rel.zip_url:   # only the version is known (the last check)
                     rel = updates.fetch_latest(VERSION)
                     if not updates.is_newer(rel.version, VERSION):
-                        raise ValueError(f"v{VERSION} is already the latest version")
+                        raise ValueError(i18n.already_latest(VERSION))
                     self.update = rel
-                self.notify_any(f"Downloading version {rel.version}. Halo Battery restarts "
-                                f"by itself when it is ready.", f"{APP_TITLE} update")
+                self.notify_any(i18n.update_downloading(rel.version), i18n.UPDATE_TITLE)
                 staging = updates.staging_dir()
                 new_app = updates.download(rel, staging, VERSION, progress=self._update_progress)
                 self.cfg.update(update_from=VERSION, update_staging=staging,
@@ -2159,8 +2440,7 @@ class App:
             log.warning("update failed: %s", e)
             self.update_progress = None
             self.refresh_menus()
-            self.notify_any(f"The update could not be installed ({e}). The release page "
-                            f"is open, so it can be downloaded by hand.", f"{APP_TITLE} update")
+            self.notify_any(i18n.update_install_failed(e), i18n.UPDATE_TITLE)
             self.open_update()
             return
         self.quit()                                  # the runner waits for this exit
@@ -2288,14 +2568,14 @@ def probe():
             p.switch_bluetooth = bool(app.cfg.get("playstation_full_mode", False))
         res += p.poll()
         print("\n".join(p.diagnostics()))
-    print("\n=== Summary ===")
+    print("\n=== 汇总 ===")
     for s in res:
         print(describe(s))
     if not res:
-        print("Nothing found.")
+        print("未发现设备。")
     # always list every HID device: the case worth dumping is a device that did
     # not answer while others did, and that never reaches the branch above
-    print("\nAll HID devices:")
+    print("\n全部 HID 设备：")
     print("\n".join(dump_hid()))
 
 

@@ -32,7 +32,14 @@ except ImportError:          # pragma: no cover
 _lock = threading.Lock()
 _cache: Dict[int, Tuple[FrozenSet[str], List[dict]]] = {}
 _short_at: Dict[int, float] = {}      # vid -> when a short result was last re-read
-_stats = {"hidapi": 0, "cached": 0, "skipped": 0, "short": 0}
+_stats = {"hidapi": 0, "cached": 0, "skipped": 0, "short": 0, "rounds": 0}
+
+# One poll round asks every provider, and each of them asks for the device list.
+# The list cannot change between them in any way that matters, so a round takes one
+# snapshot (begin_round) and all of its calls compare against that one - 30 calls to
+# the configuration manager become one. It is per thread: the Bluetooth thread and
+# the diagnostics must see a fresh list of their own.
+_round = threading.local()
 
 # hidapi opens every device it lists to read its attributes, so it can return fewer entries
 # than there are interfaces for that vendor: a collection it could not open right then is
@@ -78,6 +85,9 @@ if sys.platform == "win32":
 def interface_paths() -> Optional[FrozenSet[str]]:
     """Paths of the present HID interfaces, lower-case, without opening any device.
     None if the configuration manager is not available (non-Windows)."""
+    snapshot = getattr(_round, "paths", None)
+    if snapshot is not None:                 # inside begin_round(): the round's snapshot
+        return snapshot
     if _cfgmgr is None:
         return None
     for _ in range(4):                       # the list can grow between the two calls
@@ -143,6 +153,19 @@ def enumerate(vid: int = 0) -> List[dict]:  # noqa: A001  (mirrors hid.enumerate
         _stats["hidapi"] += 1
         _cache[vid] = (paths, result)
         return list(result)
+
+
+def begin_round() -> None:
+    """Take the round's snapshot of the device list. Cheap (one configuration
+    manager call); pair it with end_round() in a finally block."""
+    _round.paths = interface_paths()
+    if _round.paths is not None:
+        _stats["rounds"] += 1
+
+
+def end_round() -> None:
+    """Forget the round's snapshot, so a later caller sees a fresh list."""
+    _round.paths = None
 
 
 def stats() -> Dict[str, int]:

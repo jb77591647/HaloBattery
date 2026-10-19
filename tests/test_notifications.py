@@ -18,11 +18,11 @@ from test_hide_rename import dev, hb, make_app  # noqa: E402
 
 class TextTests(unittest.TestCase):
     def test_texts_are_the_ones_users_see(self):
-        self.assertEqual(hb.low_battery_text("G502", 15, False), "G502: 15% left. Time to charge.")
-        self.assertEqual(hb.low_battery_text("Pad", None, True), "Pad: battery is low. Time to charge.")
-        self.assertEqual(hb.fully_charged_text("G502"), "G502 is fully charged.")
-        self.assertIn("\"Update to v1.2.3\"", hb.update_text("1.2.3"))
-        self.assertIn("\"Download v1.2.3…\"", hb.update_text("1.2.3", install=False))
+        self.assertEqual(hb.low_battery_text("G502", 15, False), "G502：剩余 15%。该充电了。")
+        self.assertEqual(hb.low_battery_text("Pad", None, True), "Pad：电量过低。该充电了。")
+        self.assertEqual(hb.fully_charged_text("G502"), "G502 已充满。")
+        self.assertIn("「更新到 v1.2.3」", hb.update_text("1.2.3"))
+        self.assertIn("「下载 v1.2.3…」", hb.update_text("1.2.3", install=False))
 
     def test_real_low_battery_alert_uses_the_shared_text(self):
         app = make_app({"low": 20})

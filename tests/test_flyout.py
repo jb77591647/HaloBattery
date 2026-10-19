@@ -26,13 +26,15 @@ class ColourTests(unittest.TestCase):
     def test_gradient_colour_is_abgr(self):
         self.assertEqual(flyout.abgr("#99112233"), 0x99332211)
 
-    def test_translucent_colours_are_laid_over_the_tint(self):
-        dark = flyout.colours(False)
-        self.assertEqual(dark["text"], "#f2f2f2")
-        self.assertEqual(dark["muted"], "#9e9e9e")        # 60 % of #F2F2F2 over #202020
-        light = flyout.colours(True)
-        self.assertEqual(light["text"], "#1a1a1a")
-        self.assertEqual(dark["faint"], "#5f5f5f")        # 30 %: the pencil, dimmer than muted
+    def test_every_menu_text_is_black_in_both_themes(self):
+        # The user asked for black text: the acrylic is a light surface either way, so
+        # the same three text colours are used in the dark and the light theme.
+        for light in (False, True):
+            c = flyout.colours(light)
+            self.assertEqual(c["text"], flyout.TEXT_BLACK)
+            self.assertEqual(c["muted"], flyout.TEXT_BLACK)     # disabled items, header detail
+            self.assertEqual(c["faint"], flyout.TEXT_BLACK)     # the header's pencil
+        self.assertEqual(flyout.TEXT_BLACK.lower(), "#000000")
 
     def test_transparent_key_is_next_to_the_tint_and_not_a_used_colour(self):
         for light in (False, True):
@@ -367,6 +369,94 @@ class HeaderTests(unittest.TestCase):
         self.assertEqual(flyout.wrap("", 28, measure), [""])
         self.assertEqual(flyout.wrap("a", 1, measure), ["a"])         # never an endless loop
 
+
+class ManyDevicesHeaderTests(unittest.TestCase):
+    """The header lists every device, one line group each: the user asked for all of
+    them in the one box at the top, with the tray keeping a single icon."""
+
+    def rows(self, *entries, width_item="Exit"):
+        self.entries = list(entries)
+        menu = Menu(flyout.HeaderItem(entries=lambda: self.entries),
+                    Item(width_item, lambda: None))
+        rows = flyout.build_rows(menu)
+        self.w, self.h = flyout.layout(rows, FakeStyle(), measure, lambda g: 10)
+        return rows
+
+    def test_the_devices_stack_in_one_header(self):
+        rows = self.rows(flyout.HeaderEntry("G502 LIGHTSPEED", "76%"),
+                         flyout.HeaderEntry("Arctis Nova 7", "70%"))
+        header = rows[0]
+        self.assertEqual(header.kind, "header")
+        self.assertEqual([(e.title, e.detail) for e in header.entries],
+                         [("G502 LIGHTSPEED", "76%"), ("Arctis Nova 7", "70%")])
+        # each device: name, a 2 px gap, its detail; 8 px between two devices
+        self.assertEqual(header.entries[0].h, 17 + 2 + 17)
+        self.assertEqual(header.entries[1].top, header.entries[0].top + 36 + 8)
+        # 8 above, both devices, 8 below, then its own separator (4 + 1 + 4)
+        self.assertEqual(header.h, 8 + 36 + 8 + 36 + 8 + 9)
+        self.assertEqual(header.lines, [("G502 LIGHTSPEED", False), ("76%", True),
+                                        ("Arctis Nova 7", False), ("70%", True)])
+        self.assertEqual(rows[1].y, 4 + header.h, "the items follow the whole box")
+
+    def test_the_name_wraps_and_stays_inside_the_menu(self):
+        rows = self.rows(flyout.HeaderEntry("8K wireless mouse (Compx NANO receiver)", "60%"))
+        header = rows[0]
+        room = flyout.header_text_width(self.w, FakeStyle())
+        self.assertGreater(len(header.lines), 2, "a long name takes more than one line")
+        for text, _detail in header.lines:
+            self.assertLessEqual(measure(text), room)
+        self.assertEqual(" ".join(t for t, d in header.lines if not d),
+                         "8K wireless mouse (Compx NANO receiver)")
+
+    def test_a_device_with_a_pencil_keeps_its_click_and_its_edit_apart(self):
+        picked, edited = [], []
+        entries = [flyout.HeaderEntry("A", "10%", action=lambda: picked.append("a"),
+                                      edit=lambda icon: edited.append("a")),
+                   flyout.HeaderEntry("B", "20%", action=lambda: picked.append("b"),
+                                      edit=lambda icon: edited.append("b"))]
+        rows = self.rows(*entries)
+        p = object.__new__(flyout._Panel)
+        p.rows, p.style = rows, FakeStyle()
+        p.w, p.h = self.w, self.h
+        p.x, p.y, p.hover, p.part, p.child_row = 100, 200, None, None, None
+        p.win = object()
+        e = rows[0].entries[1]
+        self.assertEqual(p.hit(160, 200 + e.top + 5), (0, "entry:1"))
+        x0, y0, x1, y1 = flyout.entry_edit_box(e, p.w, p.style)
+        self.assertEqual(p.hit(100 + (x0 + x1) // 2, 200 + (y0 + y1) // 2), (0, "edit:1"))
+        # the highlight covers the line under the mouse, not the whole box
+        p.hover, p.part = 0, "entry:1"
+        self.assertEqual(p.highlight_box(), (4, e.top - 2, p.w - 4, e.top + e.h + 2))
+
+    def test_the_keyboard_walks_the_devices(self):
+        entries = [flyout.HeaderEntry("A", "10%", action=lambda: None),
+                   flyout.HeaderEntry("B", "20%", action=lambda: None)]
+        rows = self.rows(*entries)
+        p = object.__new__(flyout._Panel)
+        p.rows, p.style = rows, FakeStyle()
+        p.w, p.h = self.w, self.h
+        p.x, p.y, p.hover, p.part, p.child_row = 100, 200, None, None, None
+        p.win = object()
+        p.draw = lambda: None
+        p.update_highlight = lambda: None
+        p.move_hover(+1)
+        self.assertEqual((p.hover, p.part), (0, "entry:0"))
+        p.move_hover(+1)
+        self.assertEqual((p.hover, p.part), (0, "entry:1"))
+        p.move_hover(+1)
+        self.assertEqual(p.hover, 1, "then on to the items")
+
+    def test_a_header_without_devices_says_so(self):
+        rows = self.rows()
+        self.assertEqual(rows[0].kind, "header")
+        self.assertFalse(rows[0].selectable)
+        self.assertEqual(rows[0].lines, [("", False)])
+
+    def test_the_classic_menu_gets_all_of_them_as_one_item(self):
+        item = flyout.HeaderItem(entries=lambda: [flyout.HeaderEntry("A", "10%"),
+                                                  flyout.HeaderEntry("B", "20%")])
+        self.assertEqual(item.text, "A: 10%; B: 20%")
+
 class FakeWindow:
     """Records what the highlight code does to a tkinter window."""
 
@@ -466,26 +556,26 @@ class PencilTests(unittest.TestCase):
     def test_only_the_pencil_is_under_the_mouse(self):
         p = self.panel(lambda icon: None)
         x0, y0, x1, y1 = flyout.edit_box(p.rows[0], p.w, p.style)
-        self.assertEqual(p.hit(p.x + (x0 + x1) // 2, p.y + (y0 + y1) // 2), (0, "edit"))
+        self.assertEqual(p.hit(p.x + (x0 + x1) // 2, p.y + (y0 + y1) // 2), (0, "edit:0"))
         self.assertEqual(p.hit(p.x + 40, p.y + (y0 + y1) // 2), (None, None))   # the name
         self.assertEqual(p.hit(p.x + (x0 + x1) // 2, p.y + y1 + 20), (None, None))
 
     def test_the_highlight_covers_the_pencil(self):
         p = self.panel(lambda icon: None)
-        p.hover, p.part = 0, "edit"
+        p.hover, p.part = 0, "edit:0"
         self.assertEqual(p.highlight_box(), flyout.edit_box(p.rows[0], p.w, p.style))
 
     def test_the_pencil_brightens_under_the_mouse(self):
         p = self.panel(lambda icon: None)
-        p.set_hover(0, "edit")
-        p.set_hover(0, "edit")
+        p.set_hover(0, "edit:0")
+        p.set_hover(0, "edit:0")
         p.set_hover(1, None)
-        self.assertEqual(self.draws, [(0, "edit"), (1, None)])        # redrawn on a change only
+        self.assertEqual(self.draws, [(0, "edit:0"), (1, None)])      # redrawn on a change only
 
     def test_the_keyboard_reaches_the_pencil(self):
         p = self.panel(lambda icon: None)
         p.move_hover(+1)
-        self.assertEqual((p.hover, p.part), (0, "keyboard"))
+        self.assertEqual((p.hover, p.part), (0, "edit:0"))
 
     def test_a_click_closes_the_menu_and_edits(self):
         done = []
@@ -493,7 +583,7 @@ class PencilTests(unittest.TestCase):
         host = object.__new__(flyout.FlyoutHost)
         host._icon, host.closed = "icon", False
         host.close = lambda: setattr(host, "closed", True)
-        host._activate(p, 0, "edit")
+        host._activate(p, 0, "edit:0")
         for _ in range(100):
             if done:
                 break

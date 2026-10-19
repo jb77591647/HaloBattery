@@ -63,6 +63,25 @@ HITSCAN_SHAPE = [
 CRAZYLIGHT_DONGLE = bytes.fromhex("08 04 00 00 00 02 14 00 0d ea 00 00 00 00 00 00 3c")
 CRAZYLIGHT_CABLE = bytes.fromhex("08 04 00 00 00 02 19 01 0e 52 00 00 00 00 00 00 cd")
 
+# the "Compx" 8K NANO receiver (373b:11fe), captured on real hardware: manufacturer
+# 'Compx', product 'Wireless mouse 8k NANO dongle-L', ten collections with the
+# 17-byte report on ff02:0002 only. It answered the stock power query with 60 %,
+# not charging, 4086 mV.
+COMPX_SHAPE = [
+    (0, 0x0001, 0x0002),
+    (1, 0xFF05, 0x0000),
+    (1, 0xFF03, 0x0000),
+    (1, 0x000C, 0x0001),
+    (1, 0x0001, 0x0080),
+    (1, 0xFF02, 0x0002),
+    (1, 0xFF04, 0x0002),
+    (1, 0xFF06, 0x0002),
+    (2, 0x0001, 0x0006),
+    (1, 0x0001, 0x0002),
+]
+
+COMPX_REPLY = bytes.fromhex("08 04 00 00 00 02 3c 00 0f f6 00 00 00 00 00 00 06")
+
 
 def reply(level, power=0, mv=0, command=P.CMD_POWER, header=P.PAYLOAD_HEADER,
           break_checksum=False):
@@ -366,6 +385,59 @@ class PulsarTest(unittest.TestCase):
             self.assertEqual((level, False), P.parse_power(frame))
             self.assertEqual(mv, P.voltage_mv(frame))
 
+    # ------------------------------------------- the Compx 8K NANO receiver (373b:11fe)
+
+    def test_the_captured_compx_frame_parses(self):
+        self.assertEqual((60, False), P.parse_power(COMPX_REPLY))
+        self.assertEqual(4086, P.voltage_mv(COMPX_REPLY))
+
+    def test_the_compx_receiver_is_read(self):
+        bus = self.one_receiver(vid=0x373B, pid=0x11FE, replies=[COMPX_REPLY],
+                                shape=COMPX_SHAPE, lengths={(0xFF02, 0x0002): 17})
+        provider = P.PulsarProvider()
+        found = provider.poll()
+        self.assertEqual(1, len(found), "the 11fe receiver was not claimed")
+        d = found[0]
+        self.assertEqual("pulsar:373b11fe", d.key)
+        self.assertEqual(60, d.level)
+        self.assertFalse(d.charging)
+        self.assertTrue(d.online)
+        self.assertEqual("mouse", d.kind)
+        self.assertEqual([(0xFF02, 0x0002)], bus.written(),
+                         "the frame must go to the 17-byte collection, not ff06 (49 bytes)")
+        self.assertIn("4086 mV", "\n".join(provider.diagnostics()))
+
+    def test_the_compx_receiver_is_read_while_its_mouse_is_asleep(self):
+        # nothing to drain and no reply: the device stays unknown rather than wrong
+        self.one_receiver(vid=0x373B, pid=0x11FE, replies=[], shape=COMPX_SHAPE)
+        self.assertEqual([], P.PulsarProvider().poll())
+
+    def test_a_chatty_receiver_does_not_stall_the_drain(self):
+        # a receiver that keeps handing back stale frames must not hold the poll:
+        # the drain stops at FLUSH_MAX_READS instead of chasing the queue forever
+        class Endless:
+            def __init__(self):
+                self.reads = 0
+
+            def read(self, length, timeout_ms=0):
+                self.reads += 1
+                return COMPX_REPLY
+
+        dev = Endless()
+        P.PulsarProvider()._drain(dev)
+        self.assertEqual(P.FLUSH_MAX_READS, dev.reads)
+
+    def test_the_compx_receiver_keeps_its_reading_greyed_when_the_mouse_sleeps(self):
+        self.one_receiver(vid=0x373B, pid=0x11FE, replies=[COMPX_REPLY], shape=COMPX_SHAPE)
+        provider = P.PulsarProvider()
+        with mock.patch.object(P.time, "time", return_value=2000.0):
+            self.assertEqual(1, len(provider.poll()))
+        with mock.patch.object(P.time, "time", return_value=2060.0):
+            kept = provider.poll()
+        self.assertEqual(1, len(kept), "the receiver is still plugged in")
+        self.assertFalse(kept[0].online)
+        self.assertEqual(60, kept[0].level)
+
 
     # ------------------------------------------------- the idle mouse (#87, later report)
 
@@ -417,6 +489,49 @@ class PulsarTest(unittest.TestCase):
         diag = "\n".join(provider.diagnostics())
         self.assertIn("did not answer", diag)
         self.assertIn("greyed", diag)
+
+    # ------------------------------------- a stranger's dongle on a shared vid:pid
+
+    def test_a_receiver_that_never_answers_is_probed_only_every_few_polls(self):
+        # the vendor ids in PIDS are shared with other dongles (Compx, Holtek). One of
+        # those never speaks the Pulsar frames, so every poll used to sit through a
+        # full read timeout. After SILENT_POLLS silent polls it is probed rarely.
+        bus = self.one_receiver(vid=0x373B, pid=0x11FE, replies=[], shape=COMPX_SHAPE)
+        provider = P.PulsarProvider()
+        for _ in range(P.SILENT_POLLS):
+            provider.poll()
+        opened = sum(c.opened for c in bus.cols)
+        self.assertGreater(opened, 0)
+        for _ in range(P.PROBE_EVERY - 1):
+            provider.poll()                  # the silent stretch: no open at all
+        self.assertEqual(opened, sum(c.opened for c in bus.cols))
+        provider.poll()                      # the probe round
+        self.assertGreater(sum(c.opened for c in bus.cols), opened)
+        self.assertIn("probing again", "\n".join(provider.diagnostics()))
+
+    def test_a_receiver_that_answered_once_is_still_read_every_poll(self):
+        # a real mouse must come back at once when it wakes: one answer makes the
+        # channel a normal one again, so silence never slows it down
+        bus = self.one_receiver(replies=[reply(64, 1, 4020)])
+        provider = P.PulsarProvider()
+        provider.poll()
+        for _ in range(P.SILENT_POLLS + 3):
+            before = sum(c.opened for c in bus.cols)
+            provider.poll()
+            self.assertGreater(sum(c.opened for c in bus.cols), before,
+                               "a channel that answered before is read on every poll")
+
+    def test_a_pulled_receiver_starts_its_count_again(self):
+        bus = self.one_receiver(vid=0x373B, pid=0x11FE, replies=[], shape=COMPX_SHAPE)
+        provider = P.PulsarProvider()
+        for _ in range(P.SILENT_POLLS):
+            provider.poll()
+        bus.cols.clear()                     # unplugged
+        provider.poll()
+        self.assertEqual({}, provider._never)
+        self.one_receiver(vid=0x373B, pid=0x11FE, replies=[], shape=COMPX_SHAPE)
+        provider.poll()                      # back: probed at once, count from zero
+        self.assertEqual(1, provider._never.get("pulsar:373b11fe", 0))
 
 
 if __name__ == "__main__":

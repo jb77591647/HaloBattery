@@ -27,6 +27,7 @@ import time
 from typing import Callable, Dict, List, Optional
 
 from .base import DeviceStatus, Provider, log
+from . import btwin
 
 K_BAT = "{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2"
 K_CONN = "{83DA6326-97A6-4088-9453-A1923F573B29} 15"
@@ -98,18 +99,26 @@ PS_SCRIPT = PS_COMMON + r"""
 ConvertTo-Json -InputObject (Get-BtSnapshot) -Compress -Depth 4
 """
 
+# How often the watcher takes a full snapshot (device list + battery levels).
+# One snapshot costs about 3 s of PowerShell time (Get-PnpDevice ~1.5 s +
+# Get-PnpDeviceProperty ~1.4 s, both roughly fixed per call), so this is the
+# trade between freshness and work done in the background. 20 s means a headset
+# that is switched on shows up within 20 s at worst - 60 s was too long to feel
+# like an update at all.
+FULL_SNAPSHOT_S = 20
+
 # Long-running watcher: checks only the WinRT connection state every 2 s (no
 # PowerShell start-up, no device scan), and takes a full snapshot with battery
-# levels right after a device connects or disconnects (then again at +3, +8 and
-# +15 s, because Windows reports the battery a little after connecting) and
-# once a minute. Each snapshot is printed as one JSON line. The script exits by
-# itself when the app's process is gone.
+# levels right after a device connects or disconnects (then again at +2, +5 and
+# +10 s, because Windows reports the battery a little after connecting) and
+# every FULL_SNAPSHOT_S. Each snapshot is printed as one JSON line. The script
+# exits by itself when the app's process is gone.
 WATCH_SCRIPT = PS_COMMON + r"""
 $parent = %PPID%
 function Emit($snap) { [Console]::Out.WriteLine((ConvertTo-Json -InputObject $snap -Compress -Depth 4)); [Console]::Out.Flush() }
 $queue = New-Object 'System.Collections.Generic.List[datetime]'
 $snap = Get-BtSnapshot; Emit $snap
-$roots = $snap.roots; $prev = Get-ConnKey $snap.aep; $nextFull = (Get-Date).AddSeconds(60)
+$roots = $snap.roots; $prev = Get-ConnKey $snap.aep; $nextFull = (Get-Date).AddSeconds(%FULL%)
 while ($true) {
   try { $null = [System.Diagnostics.Process]::GetProcessById($parent) } catch { break }
   Start-Sleep -Milliseconds 2000
@@ -118,14 +127,14 @@ while ($true) {
     $key = Get-ConnKey (Get-BtConn $roots)
     if ($key -ne $prev) {
       $prev = $key; $queue.Clear()
-      foreach ($s in 0, 3, 8, 15) { $queue.Add($now.AddSeconds($s)) }
+      foreach ($s in 0, 2, 5, 10) { $queue.Add($now.AddSeconds($s)) }
     }
   }
   $due = $false
   while ($queue.Count -gt 0 -and $queue[0] -le $now) { $queue.RemoveAt(0); $due = $true }
   if ($due -or $now -ge $nextFull) {
     $snap = Get-BtSnapshot; Emit $snap
-    $roots = $snap.roots; $prev = Get-ConnKey $snap.aep; $nextFull = (Get-Date).AddSeconds(60)
+    $roots = $snap.roots; $prev = Get-ConnKey $snap.aep; $nextFull = (Get-Date).AddSeconds(%FULL%)
   }
 }
 """
@@ -345,6 +354,56 @@ class BluetoothProvider(Provider):
             log.info(line)
         return result
 
+    def fast_poll(self) -> Optional[List[DeviceStatus]]:
+        """The devices and their levels read natively (btwin.py), in a few ms.
+
+        The same properties as the PowerShell route, so the numbers agree - but
+        cheap enough to run every couple of seconds, which is what makes a level
+        change and a headset that was just switched on show up at once instead of
+        a minute later.
+
+        The PowerShell snapshot stays the authority on *connection*: the PnP flag
+        can read False for a moment while a headset is playing, so a device the
+        last snapshot showed as online is never hidden here. Hiding happens in
+        merge(), on the snapshot. None - the native route is not available.
+        """
+        data = btwin.snapshot()
+        if data is None:
+            return None
+        groups: Dict[str, dict] = {}
+        for node in data["nodes"]:
+            mac = btwin.mac_of(str(node.get("id") or ""))
+            if not mac:
+                continue
+            g = groups.setdefault(mac, {"name": "", "root_name": "", "level": None,
+                                        "connected": None, "audio": False})
+            name = str(node.get("name") or "").strip()
+            if name:
+                g["name"] = g["name"] or name
+                if node.get("root"):
+                    g["root_name"] = g["root_name"] or name
+            if node.get("battery") is not None:
+                g["level"] = int(node["battery"])
+            if node.get("connected") is not None:
+                g["connected"] = bool(g["connected"]) or bool(node["connected"])
+            g["audio"] = g["audio"] or bool(node.get("audio"))
+
+        out: List[DeviceStatus] = []
+        for mac, g in groups.items():
+            level = g["level"] if g["level"] is not None else self._levels.get(mac)
+            if level is None:
+                continue                      # nothing known yet: the snapshot will name it
+            self._levels[mac] = int(level)
+            key = f"bt:{mac}"
+            known = self._shown.get(key)
+            shown = g["connected"] if known is None else (known.online or bool(g["connected"]))
+            if not shown:
+                continue
+            name = (g["root_name"] or g["name"] or f"Bluetooth {mac}").strip()
+            kind = "headset" if g["audio"] else ""
+            out.append(DeviceStatus(key, name, int(level), False, True, "bluetooth", kind=kind))
+        return out
+
     def handle(self, raw: str) -> List[DeviceStatus]:
         """One snapshot line from the watcher -> the devices to show."""
         self._diag = []
@@ -419,7 +478,8 @@ class BluetoothWatcher:
         self._thread = threading.Thread(target=self._run, daemon=True)
 
     def command(self) -> List[str]:
-        script = WATCH_SCRIPT.replace("%PPID%", str(os.getpid()))
+        script = (WATCH_SCRIPT.replace("%PPID%", str(os.getpid()))
+                  .replace("%FULL%", str(FULL_SNAPSHOT_S)))
         return ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script]
 
     def start(self) -> "BluetoothWatcher":

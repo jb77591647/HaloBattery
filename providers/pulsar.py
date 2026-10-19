@@ -5,6 +5,7 @@ Protocol from andrewrabert/python-pulsar-mouse-tool, which also backs the
 
   * 3554:f508  Pulsar X2 V2 Mini (1 kHz dongle)      3554:f507  the same mouse on the cable
   * 3554:f58f  ATK VXE R1 SE+ (wired)                373b:1085  ATK VXE R1 SE+ (2.4 GHz)
+  * 373b:11fe  "Compx" 8K NANO receiver (no mouse model printed on the dongle)
   * 3554:f58a  VXE R1 Pro Max (1 kHz dongle, #87)    3554:f58c  the same mouse on its cable
   * 3710:5406  Pulsar X2 CrazyLight Mini (2.4 GHz)   3710:3414  the same mouse on the cable
   * the Kysona M600 and the VXE Dragonfly R1 Pro use the same protocol (their ids are
@@ -150,6 +151,18 @@ def output_length(path) -> Optional[int]:
 READ_ATTEMPTS = 4
 READ_TIMEOUT_MS = 250
 FLUSH_TIMEOUT_MS = 30
+# A receiver that never answers costs READ_ATTEMPTS read timeouts on every poll.
+# The vendor ids in PIDS are shared with other dongles, so one of those can be in
+# the tree and never reply, all day. After SILENT_POLLS polls with no reply at all,
+# such a channel is probed once every PROBE_EVERY polls. A channel that answered
+# even once is read on every poll: an idle mouse must come back at once.
+SILENT_POLLS = 5
+PROBE_EVERY = 5
+# The Compx 8K NANO receiver (373b:11fe) repeats its answer to one request many
+# times - 201 replies to 201 requests came back in a 20 s capture, i.e. one per
+# request, but a burst of duplicates after a single one is just as likely. Read
+# only until the queue goes quiet, capped so a chatty receiver cannot stall a poll.
+FLUSH_MAX_READS = 64
 
 # vendor id -> product ids
 PIDS: Dict[int, Dict[int, str]] = {
@@ -162,6 +175,7 @@ PIDS: Dict[int, Dict[int, str]] = {
     },
     0x373B: {
         0x1085: "ATK VXE R1 SE+ (2.4 GHz)",
+        0x11FE: "8K wireless mouse (Compx NANO receiver)",
     },
     0x3770: {
         0x0200: "Hitscan Hyperlight (2.4 GHz)",
@@ -212,6 +226,15 @@ class PulsarProvider(Provider):
         self._diag: List[str] = []
         # key -> (name, level, charging, when it was last read)
         self._last: Dict[str, Tuple[str, int, bool, float]] = {}
+        # A receiver speaks the ATK/Pulsar frames only if its mouse is one of the
+        # models in PIDS - the vendor ids are shared with other dongles (Compx,
+        # Holtek), so a stranger's receiver can sit on the same vid:pid and never
+        # answer. Opening it costs a full read timeout on every poll (a few hundred
+        # ms). Count the polls such a channel has never answered in and probe it
+        # rarely; a channel that has answered once is read every poll, as before.
+        self._never: Dict[str, int] = {}   # key -> polls with no reply at all
+        self._ever: set = set()            # keys that answered at least once
+        self._round = 0
 
     def _pick(self, infos: List[dict]) -> Optional[dict]:
         """The collection to open.
@@ -280,7 +303,10 @@ class PulsarProvider(Provider):
                 pass
 
     def _drain(self, dev) -> None:
-        for _ in range(4):
+        # The first read after opening a silent receiver often blocks until the
+        # timeout, so the burst is bounded: stale frames left behind are dropped
+        # by the next drain instead of costing a whole poll here.
+        for _ in range(FLUSH_MAX_READS):
             if not dev.read(PAYLOAD_LEN, FLUSH_TIMEOUT_MS):
                 return
 
@@ -288,6 +314,7 @@ class PulsarProvider(Provider):
         self._diag = []
         out = []
         now = time.time()
+        self._round += 1
         found: set = set()      # answered this poll
         present: set = set()    # enumerated this poll, answering or not
         for vid, pids in PIDS.items():
@@ -302,6 +329,11 @@ class PulsarProvider(Provider):
                     continue
                 key = f"pulsar:{vid:04x}{pid:04x}"
                 present.add(key)
+                if key not in self._ever and self._never.get(key, 0) >= SILENT_POLLS:
+                    if self._round % PROBE_EVERY:
+                        continue      # never answered: probe it every few polls only
+                    self._diag.append(f"[Pulsar] {key}: silent for {self._never[key]} "
+                                      f"polls, probing again")
                 d = self._pick(mine)
                 if d is None:
                     continue
@@ -314,8 +346,14 @@ class PulsarProvider(Provider):
                 parsed = parse_power(reply)
                 if parsed is None:
                     if not reply:
+                        self._never[key] = self._never.get(key, 0) + 1
+                        if self._never[key] == SILENT_POLLS:
+                            self._diag.append(f"    no reply in {SILENT_POLLS} polls: "
+                                              f"probed every {PROBE_EVERY} polls from now on")
                         self._diag.append("    no reply (asleep, or the mouse is idle)")
                     continue
+                self._ever.add(key)
+                self._never.pop(key, None)
                 level, on_cable = parsed
                 mv = voltage_mv(reply)
                 if mv:
@@ -342,6 +380,11 @@ class PulsarProvider(Provider):
                                         kind="mouse", wake_on_input=True))
             else:
                 del self._last[key]
+        # a receiver that is gone (or replaced) starts its count again when it is back
+        for key in [k for k in self._never if k not in present]:
+            del self._never[key]
+        for key in [k for k in self._ever if k not in present]:
+            self._ever.discard(key)
         return out
 
     def diagnostics(self) -> List[str]:

@@ -7,12 +7,49 @@ and the project follows [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Changed
+- **Bluetooth devices and levels are read natively, so they appear at once**: the
+  PowerShell route (Get-PnpDevice / Get-PnpDeviceProperty) has ~1.5 s + ~1.4 s of fixed
+  CIM overhead per snapshot, which is why a headset that was just switched on could take
+  a minute to show up. `providers/btwin.py` reads the very same Windows properties
+  (DEVPKEY_Bluetooth_Battery, DEVPKEY_Bluetooth_IsConnected) through SetupAPI in about
+  4 ms, so the levels are refreshed every 2 seconds: a headset is there ~19 ms after
+  start-up instead of ~7 s, and a level change shows up in 2 s instead of 60.
+- **The whole interface is in Chinese**: every menu, tooltip and notification the app
+  shows is translated, device types included (the `halo/i18n.py` module holds the text).
+- **One tray icon for the whole app**: the tray shows a single icon whatever the number
+  of devices. Every device sits in the one box at the *top* of the menu - its name and
+  its level, one under the other - and each has its own pencil; picking a device's line
+  moves that device's icon into the tray. All devices are still read and still alert,
+  whatever the tray shows.
+- **A window with every device**: the tray icon's own action (a left click, and so a
+  double click) opens a window listing all the devices with their type and their level;
+  it refreshes itself while it is open, and a low device's level is in red. Opening it
+  reads every device at once, and the app polls every 5 s while it is on screen, so the
+  numbers it shows are live ones rather than the reading from a minute ago.
+- **The menu text is black and upright**: the system UI font (Microsoft YaHei UI on a
+  Chinese Windows), never italic, in black in both the dark and the light theme.
 - **A tidier repository and a shorter README**: the app's modules moved into the `halo/`
   package (`halo_battery.pyw` stays the entry point), the .bat helpers into `scripts/`
   and CONTRIBUTING.md into `.github/`. The README now fits on one screen; the full list of
   features and settings is in `docs/features.md` and the credits in `docs/credits.md`.
 
 ### Fixed
+- **A poll no longer sits through a silent stranger's dongle**: the vendor ids in
+  `providers/pulsar.py` are shared with other dongles (Compx, Holtek), so one of those
+  can be in the device tree on the same vid:pid and never answer the Pulsar frames.
+  Opening it cost a full read timeout on every poll (~310 ms measured here, the only
+  cost of a whole round). A channel that has never answered is now probed once every
+  5 polls; a channel that answered even once is still read on every poll, so an idle
+  Pulsar mouse comes back as soon as it wakes. A round now measures ~1 ms instead of
+  ~311 ms on that machine.
+- **One device list per poll round**: the ~30 providers each asked Windows for the
+  present HID interfaces, so a poll made ~30 configuration-manager calls (~11 ms).
+  `hidlist.begin_round()` takes one snapshot and every provider in the round compares
+  against it.
+- **A JBL receiver whose `open` fails now reports it on the same poll**: the reader thread
+  could be started but not have reached `open_path` yet when the poll read its
+  diagnostics, so the "open failed" line went to a reader that was already replaced. The
+  poll now waits for that first open attempt (at most a second).
 - **Start-up with portable mode no longer hangs in a folder it cannot write to**: the
   check whether the app folder is writable used `tempfile`, which on Windows retries
   forever when the folder's permissions deny creating files (Program Files). It is now one

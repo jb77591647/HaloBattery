@@ -13,7 +13,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from test_hide_rename import HideRenameTestCase, hb, make_app  # noqa: E402
+from test_hide_rename import PREFS, HideRenameTestCase, hb, make_app  # noqa: E402
 from test_tray_features import KEY, mouse  # noqa: E402
 
 REPEAT = hb.LOW_SOUND_REPEAT
@@ -190,8 +190,8 @@ class LowSoundWiringTests(HideRenameTestCase):
 
     def test_setting_is_in_preferences_and_toggles(self):
         app = make_app()
-        prefs = next(i for i in app.build_menu(None).items if i.text == "Preferences").submenu
-        item = next(i for i in prefs.items if i.text == "Sound with the low battery alert")
+        prefs = next(i for i in app.build_menu(None).items if i.text == PREFS).submenu
+        item = next(i for i in prefs.items if i.text == "低电量提醒时播放声音")
         self.assertFalse(item.checked)
         item(None)
         self.assertTrue(app.cfg["low_sound"])

@@ -37,18 +37,30 @@ class PlaceholderTests(HideRenameTestCase):
         self.addCleanup(p.stop)
 
     def test_made_once_then_only_shown_or_hidden(self):
+        # One tray icon for the whole app: the idle icon shows while no device is
+        # found or all are hidden, and hands the tray to a device's icon as soon as
+        # one is there ("tray only shows one icon").
         app = make_app()
-        app.apply([])                         # no device: the "no devices" icon shows
-        app.apply([dev()])                    # a device: it hides
+        app.apply([])                         # no device: the idle icon shows
+        app.apply([dev()])                    # a device: its icon takes the tray
         app.apply([dev()])
         app.icons.clear()                     # the device goes away
         app.apply([])
         app.apply([dev()])
-        self.assertEqual(len(self.made), 1, "one icon for the whole session")
+        self.assertEqual(len(self.made), 1, "one idle icon for the whole session")
         ph = self.made[0]
         self.assertEqual(ph.shows, [True, False, True, False])
         self.assertFalse(ph.stopped, "never stopped while the app runs")
-        self.assertFalse(ph.visible)
+        self.assertFalse(ph.visible, "the device's icon is the one in the tray")
+
+    def test_the_device_icon_takes_the_tray_over_from_the_idle_one(self):
+        app = make_app()
+        app.apply([])
+        ph = app.placeholder
+        app.apply([dev()])
+        self.assertFalse(ph.visible, "only one icon: the idle one steps aside")
+        self.assertEqual(app.selected, "logitech:C15E09CD")
+        self.assertTrue(app.icons["logitech:C15E09CD"].active)
 
     def test_no_icon_made_while_devices_are_shown(self):
         app = make_app()
@@ -78,9 +90,30 @@ class SlowStartTests(HideRenameTestCase):
             app.apply([])
             ph = app.placeholder
             self.assertEqual(ph.shows, [], "no show before the window exists")
+            self.assertTrue(app.show_idle_icon, "the idle icon is still the one to show")
             started["setup"](ph)                  # now the window exists
             app.apply([])
             self.assertEqual(ph.shows, [True])
+
+    def test_waits_for_the_window_before_hiding(self):
+        """A device arrives right after the idle icon showed: the icon is hidden, and
+        a hide asked for before its window existed is kept until the window is there."""
+        started = {}
+
+        class LateIcon(FakeTrayIcon):
+            def run(icon, setup=None):
+                started["setup"] = setup
+
+        app = make_app()
+        with mock.patch.object(hb.pystray, "Icon", LateIcon), \
+                mock.patch.object(hb, "ICON_READY_TIMEOUT", 0.01):
+            app.apply([])
+            ph = app.placeholder
+            started["setup"](ph)                  # the window exists
+            app.apply([])
+            self.assertEqual(ph.shows, [True], "the idle icon is what the tray shows")
+            app.apply([dev()])                    # a device's icon takes the tray
+            self.assertEqual(ph.shows, [True, False])
 
     def test_quick_device_after_start_leaves_no_copy(self):
         """#95: a device comes back right after the "no devices" icon was made. The old
@@ -100,9 +133,12 @@ class SlowStartTests(HideRenameTestCase):
 
 
 class DeviceIconStartTests(unittest.TestCase):
-    """The real DeviceIcon shows itself only after its window exists (#61, item 1)."""
+    """The real DeviceIcon only shows once its window exists, and only as the selected
+    device: it waits for its window instead of showing too early (#61, item 1)."""
 
-    def test_show_waits_for_the_window(self):
+    def test_a_new_device_icon_stays_out_of_the_tray(self):
+        """The tray holds one icon: a device's icon is made hidden and only shown when
+        that device becomes the selected one."""
         order = []
 
         class SlowIcon:
@@ -120,7 +156,6 @@ class DeviceIconStartTests(unittest.TestCase):
                 icon._visible = value
 
             def run(icon, setup=None):
-                time.sleep(0.2)
                 order.append(("window", True))
                 setup(icon)
 
@@ -131,7 +166,41 @@ class DeviceIconStartTests(unittest.TestCase):
         with mock.patch.object(hb.pystray, "Icon", SlowIcon):
             ic = hb.DeviceIcon(app, "logitech:C15E09CD")
             ic.update(dev())
+        self.assertEqual(order, [("window", True)], "nothing shown while unselected")
+        self.assertFalse(ic.active)
+        self.assertFalse(ic.icon.visible)
+
+    def test_the_selected_device_shows_after_its_window(self):
+        order = []
+
+        class SlowIcon:
+            def __init__(icon, *a, **k):
+                icon.title, icon.icon = "", None
+                icon._visible = False
+
+            @property
+            def visible(icon):
+                return icon._visible
+
+            @visible.setter
+            def visible(icon, value):
+                order.append(("visible", value))
+                icon._visible = value
+
+            def run(icon, setup=None):
+                order.append(("window", True))
+                setup(icon)
+
+            def update_menu(icon):
+                pass
+
+        app = make_app()
+        with mock.patch.object(hb.pystray, "Icon", SlowIcon):
+            ic = hb.DeviceIcon(app, "logitech:C15E09CD")
+            ic.update(dev())
+            ic.set_active(True)               # this device takes the tray
         self.assertEqual(order, [("window", True), ("visible", True)])
+        self.assertTrue(ic.icon.visible)
 
 
 class RenderOnceTests(unittest.TestCase):

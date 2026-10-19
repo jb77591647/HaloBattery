@@ -18,9 +18,15 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_hide_rename import FakeTrayIcon, HideRenameTestCase, hb, make_app  # noqa: E402
 from providers.base import DeviceStatus, Provider  # noqa: E402
 from providers import playstation  # noqa: E402
-from halo import history  # noqa: E402
+from halo import history, i18n  # noqa: E402
 
 REAL_DEVICE_ICON = hb.DeviceIcon          # setUp swaps it for the fake one
+
+# The menu labels the tests look up, as the app shows them.
+PREFS = i18n.tr("Preferences")
+DEVICE_TYPES = i18n.tr("Device types")
+PS_FULL_MODE = i18n.tr("PlayStation full mode (Bluetooth)")
+LOW_AT = i18n.tr("Low battery alert at")
 
 KEY = "razer:00c8:1"
 H = 3600.0
@@ -88,25 +94,26 @@ class DeviceTypeTests(HideRenameTestCase):
 
     def test_menu_lists_every_type_and_toggles(self):
         app = poll_app()
-        prefs = item(app.build_menu(None), "Preferences").submenu
-        types = item(prefs, "Device types").submenu
+        prefs = item(app.build_menu(None), PREFS).submenu
+        types = item(prefs, DEVICE_TYPES).submenu
         labels = [i.text for i in types.items]
         for label in hb.PROVIDER_LABELS.values():
-            self.assertIn(label, labels)
-        razer = item(types, "Razer mice and headsets")
+            self.assertIn(i18n.provider(label), labels)
+        razer = item(types, i18n.provider("Razer mice and headsets"))
         self.assertTrue(razer.checked)
         razer(FakeTrayIcon())
         self.assertIn("razer", app.cfg["disabled_providers"])
-        self.assertFalse(item(item(prefs, "Device types").submenu, "Razer mice and headsets").checked)
+        self.assertFalse(item(item(prefs, DEVICE_TYPES).submenu,
+                              i18n.provider("Razer mice and headsets")).checked)
 
     def test_playstation_full_mode_stays_in_preferences(self):
         # #96 is handled by "PlayStation full mode (Bluetooth)" (off = listen only), so
         # Device types has no Bluetooth switch of its own for PlayStation controllers
         app = poll_app()
-        prefs = item(app.build_menu(None), "Preferences").submenu
-        types = item(prefs, "Device types").submenu
-        self.assertFalse(any("Bluetooth" in i.text for i in types.items))
-        self.assertIn("PlayStation full mode (Bluetooth)", [i.text for i in prefs.items])
+        prefs = item(app.build_menu(None), PREFS).submenu
+        types = item(prefs, DEVICE_TYPES).submenu
+        self.assertFalse(any("蓝牙" in i.text for i in types.items))
+        self.assertIn(PS_FULL_MODE, [i.text for i in prefs.items])
 
     def test_full_mode_setting_reaches_the_playstation_provider(self):
         app = poll_app({"playstation_full_mode": True})
@@ -166,14 +173,14 @@ class DeviceLowTests(HideRenameTestCase):
         app = make_app({"low": 20})
         app.apply([mouse(35)])
         ic = app.icons[KEY]
-        sub = item(app.build_menu(ic), "Low battery alert at").submenu
-        self.assertEqual(sub.items[0].text, "Default (20%)")
+        sub = item(app.build_menu(ic), LOW_AT).submenu
+        self.assertEqual(sub.items[0].text, "默认（20%）")
         self.assertTrue(sub.items[0].checked)
         item(sub, "30%")(FakeTrayIcon())
         self.assertEqual(app.cfg["lows"], {KEY: 30})
-        self.assertTrue(item(item(app.build_menu(ic), "Low battery alert at").submenu, "30%").checked)
+        self.assertTrue(item(item(app.build_menu(ic), LOW_AT).submenu, "30%").checked)
         # a new level that the device is already under alerts on the next reading
-        item(sub, "Default (20%)")(FakeTrayIcon())
+        item(sub, "默认（20%）")(FakeTrayIcon())
         self.assertEqual(app.cfg["lows"], {})
         item(sub, "30%")(FakeTrayIcon())
         app.apply([mouse(29)])

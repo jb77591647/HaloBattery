@@ -15,12 +15,15 @@ The low battery notification fires once, and again only after the device has bee
 
 ## Tray menu
 
-Right-click a device icon to open its menu. It looks like a Windows 11 menu (acrylic background, rounded corners, the light or dark app theme) and is sharp at any display scale. If it does not work on your PC, set `"fluent_menu": false` in `%APPDATA%\HaloBattery\config.json` to get the classic Windows menu back.
+Right-click the tray icon to open its menu. It looks like a Windows 11 menu (acrylic background, rounded corners, the light or dark app theme) and is sharp at any display scale. If it does not work on your PC, set `"fluent_menu": false` in `%APPDATA%\HaloBattery\config.json` to get the classic Windows menu back.
+
+There is one tray icon whatever the number of devices. All of them are in the box at the top of the menu - name and level, one under the other - with a check on the one whose icon is in the tray; clicking a device's line puts that icon in the tray, and each line's pencil renames that device. A left click (and so a double click) on the tray icon opens a window listing every device with its type and level, which refreshes itself while it is open.
 
 - **Rename…**: give the device your own name (for example, two controllers with the same name). **Reset name** goes back to the device's own name.
 - **Icon**: pick the pictogram of this device (Automatic, Mouse, Keyboard, Headset, Controller or Bluetooth), for example a controller over Bluetooth that shows the Bluetooth pictogram.
 - **Low battery alert at**: an alert level for this device only (off, 5–30%), or **Default** to follow Preferences. The red ring follows it too.
 - **Hide this device**: remove its icon, for example for a controller that always reports 100%.
+- **Wireless devices**: the window with every device, its type and its level (the same one the tray icon opens)
 - **Refresh now**
 - **Preferences**:
   - **Poll interval** (15 s to 5 min) and **Low battery alert** (off, 5–30%): change them with the − and + buttons or the mouse wheel, the menu stays open

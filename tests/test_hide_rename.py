@@ -19,6 +19,17 @@ from unittest import mock
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
+from halo import i18n  # noqa: E402  (the UI is translated: the tests expect what users see)
+
+# The menu labels the tests look up, in the language the app actually shows.
+RENAME = i18n.tr("Rename…")
+RESET_NAME = i18n.tr("Reset name")
+HIDE = i18n.tr("Hide this device")
+HIDDEN = i18n.tr("Hidden devices")
+PREFS = i18n.tr("Preferences")
+NO_DEVICES = "未显示设备（已隐藏 {} 个）"
+LOW_ALERT = "{}：剩余 5%。该充电了。"
+
 # The app writes its log and settings to %APPDATA%\HaloBattery when it loads. Point it
 # at a temporary folder, so the tests never touch the real log or settings.
 _real_appdata = os.environ.get("APPDATA")
@@ -47,12 +58,20 @@ class FakeIcon:
         self.status = None
         self.stopped = False
         self.titles = []
+        # one tray icon for the whole app: only the selected device holds it
+        self.active = False
         self.icon = types.SimpleNamespace(notify=lambda text, title: app.notes.append(text),
                                           update_menu=lambda: None)
 
     def update(self, st):
         self.status = st
         self.titles.append(hb.describe(st, self.app.display_name(st)))
+
+    def set_active(self, active):
+        self.active = active
+
+    def hide(self):
+        self.set_active(False)
 
     def stop(self):
         self.stopped = True
@@ -92,6 +111,9 @@ def make_app(cfg=None):
     app.low_sound_at = {}
     app.input_wake_at = 0.0                 # wait_next's input-driven re-read (#87)
     app.placeholder = None
+    # one tray icon for the whole app: the selected device's, or the idle one
+    app.selected = None
+    app.show_idle_icon = None
     app.wake = threading.Event()
     app.light_taskbar = False
     app.update = None
@@ -148,7 +170,7 @@ class HideTests(HideRenameTestCase):
         app.hide(app.icons["logitech:C15E09CD"])
         app.apply([dev()])
         self.assertIsInstance(app.placeholder, FakeTrayIcon)
-        self.assertEqual(app.build_menu(None).items[0].text, "No devices shown (1 hidden)")
+        self.assertEqual(app.build_menu(None).items[0].text, NO_DEVICES.format(1))
 
     def test_unhide_brings_it_back(self):
         app = make_app({"hidden": {"logitech:C15E09CD": "G502"}})
@@ -319,7 +341,7 @@ class RenameTests(HideRenameTestCase):
         self.assertEqual(ic.titles[-1], "Work mouse: 76%")
         self.assertEqual(self.saved[-1]["names"], {"logitech:C15E09CD": "Work mouse"})
         app.apply([dev(level=5)])
-        self.assertEqual(app.notes, ["Work mouse: 5% left. Time to charge."])
+        self.assertEqual(app.notes, [LOW_ALERT.format("Work mouse")])
 
     def test_cancel_changes_nothing(self):
         app = make_app()
@@ -355,24 +377,26 @@ class MenuTests(HideRenameTestCase):
         app = make_app()
         app.apply([dev()])
         texts = self.texts(app.build_menu(app.icons["logitech:C15E09CD"]))
-        self.assertIn("Rename…", texts)
-        self.assertIn("Hide this device", texts)
-        self.assertNotIn("Reset name", texts)
-        self.assertNotIn("Hidden devices", texts)
+        self.assertIn(RENAME, texts)
+        self.assertIn(HIDE, texts)
+        self.assertNotIn(RESET_NAME, texts)
+        self.assertNotIn(HIDDEN, texts)
 
     def test_hidden_devices_submenu(self):
         app = make_app({"hidden": {"a": "Xbox Controller", "b": "8BitDo"}})
         menu = app.build_menu(None)
-        self.assertIn("Hidden devices", self.texts(menu))
-        sub = next(i for i in menu.items if i.text == "Hidden devices").submenu
-        self.assertEqual([i.text for i in sub.items], ["Show 8BitDo", "Show Xbox Controller"])
-        self.assertEqual(menu.items[0].text, "No devices shown (2 hidden)")
-        self.assertNotIn("Rename…", self.texts(menu), "the no-devices icon has no device items")
+        self.assertIn(HIDDEN, self.texts(menu))
+        sub = next(i for i in menu.items if i.text == HIDDEN).submenu
+        self.assertEqual([i.text for i in sub.items],
+                         [i18n.format_tr("Show {name}", name="8BitDo"),
+                          i18n.format_tr("Show {name}", name="Xbox Controller")])
+        self.assertEqual(menu.items[0].text, NO_DEVICES.format(2))
+        self.assertNotIn(RENAME, self.texts(menu), "the no-devices icon has no device items")
 
     def test_clicking_show_brings_the_device_back(self):
         app = make_app({"hidden": {"logitech:C15E09CD": "G502"}})
         menu = app.build_menu(None)
-        sub = next(i for i in menu.items if i.text == "Hidden devices").submenu
+        sub = next(i for i in menu.items if i.text == HIDDEN).submenu
         [show] = list(sub.items)
         show(FakeTrayIcon())                         # what pystray does on a click
         self.assertEqual(app.cfg["hidden"], {})
@@ -385,9 +409,9 @@ class MenuTests(HideRenameTestCase):
         ic = app.icons["logitech:C15E09CD"]
         items = {i.text: i for i in app.build_menu(ic).items if i.visible}
         with mock.patch.object(hb, "ask_name", lambda current: "Work mouse"):
-            items["Rename…"](FakeTrayIcon())
+            items[RENAME](FakeTrayIcon())
         self.assertEqual(app.cfg["names"], {"logitech:C15E09CD": "Work mouse"})
-        items["Hide this device"](FakeTrayIcon())
+        items[HIDE](FakeTrayIcon())
         self.assertEqual(app.cfg["hidden"], {"logitech:C15E09CD": "Work mouse"})
 
 
@@ -397,36 +421,129 @@ class MenuLayoutTests(HideRenameTestCase):
         app.apply([dev()])
         texts = [i.text for i in app.build_menu(app.icons["logitech:C15E09CD"]).items
                  if i.visible and i is not hb.Menu.SEPARATOR]
-        self.assertEqual(texts, ["G502 LIGHTSPEED: 76%", "Rename…", "Icon", "Low battery alert at",
-                                 "Hide this device",
-                                 "Refresh now", "Preferences", "Diagnostics…",
-                                 f"Exit (v{hb.VERSION})"])
+        # the header, then the classic menu's device line (the flyout lists every
+        # device in the header instead), then this device's items, then the window
+        self.assertEqual(texts, ["G502 LIGHTSPEED: 76%", "G502 LIGHTSPEED: 76%",
+                                 "重命名…", "图标", "低电量提醒阈值",
+                                 "隐藏此设备",
+                                 "无线设备", "立即刷新", "设置", "诊断…",
+                                 f"退出 (v{hb.VERSION})"])
+
+    def test_every_device_is_a_line_of_the_header(self):
+        """Several devices never mean several tray icons: they are lines of the one
+        header, above the items (the user asked for that)."""
+        app = make_app()
+        app.apply([dev(), dev("steelseries:22a1", "Arctis Nova 7", 70)])
+        rows = hb.flyout.build_rows(app.build_menu(app.icons["steelseries:22a1"]))
+        self.assertEqual(rows[0].kind, "header")
+        # both are online: by name; the device whose icon is in the tray is marked
+        self.assertEqual([(e.title, e.detail, e.current) for e in rows[0].entries],
+                         [("Arctis Nova 7", "70%", True),
+                          ("G502 LIGHTSPEED", "76%", False)])
+        self.assertEqual(rows[1].text, "图标", "the items follow the header")
+
+    def test_picking_a_header_line_moves_the_tray_icon(self):
+        app = make_app()
+        app.apply([dev(), dev("steelseries:22a1", "Arctis Nova 7", 70)])
+        rows = hb.flyout.build_rows(app.build_menu(app.icons["steelseries:22a1"]))
+        rows[0].entries[1].action()          # the G502's line
+        self.assertEqual(app.selected, "logitech:C15E09CD")
+        self.assertTrue(app.icons["logitech:C15E09CD"].active)
+        self.assertFalse(app.icons["steelseries:22a1"].active, "still only one icon")
+
+    def test_a_header_line_renames_its_own_device(self):
+        app = make_app()
+        app.apply([dev(), dev("steelseries:22a1", "Arctis Nova 7", 70)])
+        rows = hb.flyout.build_rows(app.build_menu(app.icons["steelseries:22a1"]))
+        with mock.patch.object(hb, "ask_name", lambda current: "Work mouse"):
+            rows[0].entries[1].edit(FakeTrayIcon())      # the G502's pencil
+        self.assertEqual(app.cfg["names"], {"logitech:C15E09CD": "Work mouse"})
+
+    def test_picking_a_device_line_moves_the_tray_icon(self):
+        app = make_app()
+        app.apply([dev(), dev("steelseries:22a1", "Arctis Nova 7", 70)])
+        items = {i.text: i for i in app.build_menu(app.icons["steelseries:22a1"]).items
+                 if i.visible}
+        items["G502 LIGHTSPEED: 76%"](app.icons["logitech:C15E09CD"])
+        self.assertEqual(app.selected, "logitech:C15E09CD")
+        self.assertTrue(app.icons["logitech:C15E09CD"].active)
+        self.assertFalse(app.icons["steelseries:22a1"].active, "still only one icon")
 
     def test_hidden_devices_sits_with_preferences(self):
         app = make_app({"hidden": {"a": "Xbox Controller"}})
         app.apply([dev()])
         texts = [i.text for i in app.build_menu(app.icons["logitech:C15E09CD"]).items
                  if i.visible and i is not hb.Menu.SEPARATOR]
-        self.assertEqual(texts, ["G502 LIGHTSPEED: 76%", "Rename…", "Icon", "Low battery alert at",
-                                 "Hide this device",
-                                 "Refresh now", "Preferences", "Hidden devices",
-                                 "Diagnostics…", f"Exit (v{hb.VERSION})"])
+        self.assertEqual(texts, ["G502 LIGHTSPEED: 76%", "G502 LIGHTSPEED: 76%",
+                                 "重命名…", "图标", "低电量提醒阈值",
+                                 "隐藏此设备",
+                                 "无线设备", "立即刷新", "设置", "已隐藏的设备",
+                                 "诊断…", f"退出 (v{hb.VERSION})"])
 
     def test_preferences_holds_the_settings(self):
         app = make_app()
         menu = app.build_menu(None)
-        prefs = next(i for i in menu.items if i.text == "Preferences").submenu
+        prefs = next(i for i in menu.items if i.text == "设置").submenu
         texts = [i.text for i in prefs.items if i is not hb.Menu.SEPARATOR]
-        self.assertEqual(texts, ["Poll interval", "Low battery alert", "Alert when fully charged",
-                                 "Estimated time left", "Quiet while gaming",
-                                 "Sound with the low battery alert",
-                                 "Keep disconnected devices until restart",
-                                 "Windows Bluetooth devices", "PlayStation full mode (Bluetooth)",
-                                 "Device types",
-                                 "Device pictogram", "Percentage in the icon", "Charging animation",
-                                 "Icon colour", "Status file for other apps",
-                                 "Start with Windows", "Check for updates",
-                                 "Check for updates now"])
+        self.assertEqual(texts, ["刷新间隔", "低电量提醒", "充满时提醒",
+                                 "预计剩余使用时间", "游戏时静默",
+                                 "低电量提醒时播放声音",
+                                 "断开后保留图标直到重启",
+                                 "Windows 蓝牙设备", "PlayStation 完整模式（蓝牙）",
+                                 "设备类型",
+                                 "设备图案", "图标显示百分比", "充电动画",
+                                 "图标颜色", "为其他程序生成状态文件",
+                                 "开机自启动", "检查更新",
+                                 "立即检查更新"])
+
+
+class DeviceWindowTests(HideRenameTestCase):
+    """The window the tray icon opens (halo/devices.py): every device, its type and
+    its level."""
+
+    def test_one_row_per_device_with_its_type_and_level(self):
+        app = make_app()
+        app.apply([dev(), dev("steelseries:22a1", "Arctis Nova 7", 70)])
+        rows = app.device_rows()
+        self.assertEqual([(r.name, r.detail, r.level) for r in rows],
+                         [("Arctis Nova 7", "鼠标", "70%"),
+                          ("G502 LIGHTSPEED", "鼠标", "76%")])
+        self.assertTrue(rows[0].current, "its icon is the one in the tray")
+        self.assertFalse(rows[1].current)
+        self.assertFalse(any(r.low for r in rows))
+
+    def test_a_charging_device_and_a_low_one(self):
+        app = make_app({"low": 20})
+        charging = DeviceStatus("steelseries:22a1", "Arctis Nova 7", 70, True, True,
+                                "steelseries", kind="headset")
+        app.apply([dev(level=15), charging])
+        rows = {r.name: r for r in app.device_rows()}
+        self.assertEqual(rows["Arctis Nova 7"].detail, "耳机 · 充电中")
+        self.assertTrue(rows["G502 LIGHTSPEED"].low, "15 % is under the alert level")
+        self.assertFalse(rows["Arctis Nova 7"].low, "charging is never low")
+
+    def test_a_sleeping_device_is_marked_and_keeps_its_last_level(self):
+        asleep = DeviceStatus("logitech:C15E09CD", "G502 LIGHTSPEED", 76, False, False,
+                              "logitech", kind="mouse")
+        app = make_app()
+        app.apply([asleep])
+        row = app.device_rows()[0]
+        self.assertEqual(row.detail, "鼠标 · 睡眠中")
+        self.assertEqual(row.level, "76%")
+
+    def test_the_trays_default_action_opens_the_window(self):
+        app = make_app()
+        app.apply([dev()])
+        app.flyout = types.SimpleNamespace(call=lambda fn: True)
+        menu = app.build_menu(app.icons["logitech:C15E09CD"])
+        item = next(i for i in menu.items if i is not hb.Menu.SEPARATOR and i.default)
+        self.assertEqual(item.text, "无线设备")
+        seen = []
+        with mock.patch.object(hb.devices, "show",
+                               lambda host, rows, refresh=None: seen.append((host, rows))):
+            item(app.icons["logitech:C15E09CD"])
+        self.assertEqual(len(seen), 1)
+        self.assertEqual([r.name for r in seen[0][1]()], ["G502 LIGHTSPEED"])
 
 
 class MenuRefreshTests(unittest.TestCase):

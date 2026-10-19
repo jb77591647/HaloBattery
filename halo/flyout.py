@@ -7,8 +7,9 @@ same pystray Menu (texts, checks, submenus) in its own borderless window:
 
 * the process is made DPI aware (enable_dpi_awareness(), called before any window
   exists) and every size is multiplied by the monitor's scale, so text is sharp;
-* Segoe UI Variable Text 13 px, Segoe Fluent Icons for the check mark, the submenu
-  chevron and the - / + buttons;
+* the system UI font (TkDefaultFont: Microsoft YaHei UI on a Chinese Windows) in
+  roman, never italic, so Chinese text has real glyphs; Segoe Fluent Icons for the
+  check mark, the submenu chevron and the - / + buttons;
 * an acrylic (blurred, translucent) background from SetWindowCompositionAttribute,
   rounded corners from DWM on Windows 11, colours from the Windows app theme.
 
@@ -53,6 +54,7 @@ CHEVRON_GAP = 16                     # between the text and the submenu chevron
 SEP_MARGIN_X, SEP_MARGIN_Y = 12, 4
 HEADER_PAD_T, HEADER_PAD_B = 8, 8     # inside the header (above its title, below its detail)
 HEADER_LINE_GAP = 2                  # between the title and the detail
+HEADER_ENTRY_GAP = 8                 # between two devices of the header
 EDIT_GAP = 8                         # between the header's title and its pencil button
 BUTTON_W, BUTTON_H, BUTTON_RADIUS = 28, 26, 4
 VALUE_MIN_W = 34
@@ -64,8 +66,7 @@ FADE_MS = 120
 SUBMENU_DELAY_MS = 200               # hover this long to open / switch a submenu
 POLL_MS = 30                         # outside clicks and focus, while the menu is open
 
-TEXT_FONTS = ("Segoe UI Variable Text", "Segoe UI")
-TEXT_PX = 13
+# the menu text is the system UI font (see _Style); only the glyph font is picked here
 ICON_FONTS = ("Segoe Fluent Icons", "Segoe MDL2 Assets")
 CHECK, CHEVRON, MINUS, PLUS, EDIT = "\uE73E", "\uE76C", "\uE738", "\uE710", "\uE70F"
 CHECK_PX, CHEVRON_PX, BUTTON_PX = 12, 10, 11
@@ -82,6 +83,7 @@ PALETTE = {
            "hover": "#12000000", "separator": "#1A000000", "border": "#26000000"},
 }
 OVERLAY_KEY = "#FF00FE"      # transparent colour of the highlight window (its corners)
+TEXT_BLACK = "#000000"       # every menu text, in both themes (see colours())
 
 
 # ------------------------------------------------------------------ colours
@@ -117,7 +119,10 @@ def colours(light: bool) -> dict:
     which is what the acrylic looks like on average. The panel's background is a
     colour key one step away from the tint: the anti-aliased edges of the letters
     blend into it, and a colour close to the acrylic keeps them from showing a halo.
-    The hover highlight keeps its real opacity (it is a window of its own)."""
+    The hover highlight keeps its real opacity (it is a window of its own).
+
+    Menu text is always black, in both themes, as the user asked: the acrylic is a
+    light surface either way, and black is the one colour that reads on it."""
     p = PALETTE[light]
     _a, r, g, b = parse_argb(p["tint"])
     base = (r, g, b)
@@ -125,9 +130,9 @@ def colours(light: bool) -> dict:
     ha, hr, hg, hb = parse_argb(p["hover"])
     return {
         "key": key,
-        "text": over(p["text"], base),
-        "muted": over(p["muted"], base),
-        "faint": over(p["faint"], base),          # the header's pencil, when not hovered
+        "text": TEXT_BLACK,
+        "muted": TEXT_BLACK,                      # disabled items, a header's detail
+        "faint": TEXT_BLACK,                      # the header's pencil, when not hovered
         "separator": over(p["separator"], base),
         "border": over(p["border"], base),
         "hover": "#%02x%02x%02x" % (hr, hg, hb),
@@ -259,27 +264,58 @@ class CounterItem(Item):
 
 
 # ------------------------------------------------------------------ header item
+class HeaderEntry:
+    """One device in a header: its name, the line under it (its level, charging, time
+    left), what picking it does, and whether it is the one whose icon is in the tray.
+
+    `action` and `edit` are plain callables: `action()` is called when the entry is
+    picked, `edit(icon)` when its pencil is pressed (the flyout runs it after the menu
+    closes, like HeaderItem's own `edit`)."""
+
+    def __init__(self, title: str, detail: str = "",
+                 action: Optional[Callable[[], None]] = None,
+                 edit: Optional[Callable[[object], None]] = None,
+                 current: bool = False):
+        self.title, self.detail = str(title or ""), str(detail or "")
+        self.action, self.edit, self.current = action, edit, current
+        self.lines: List[Tuple[str, bool]] = []   # wrapped: (text, is the detail)
+        self.top = 0                              # panel coordinates of its first line
+        self.h = 0
+
+
 class HeaderItem(Item):
-    """The heading at the top of a menu: a title (the device's name) and a detail
-    (its level, charging, time left). The flyout shows the detail on the line below
-    the title and wraps both to the width the other items need, so a long heading
-    never makes the menu wider. It cannot be chosen.
+    """The heading at the top of a menu: the devices, one under the other, each with
+    its name and a detail (its level, charging, time left). The flyout wraps both to
+    the width the other items need, so a long name never makes the menu wider.
+
+    With `entries` (a callable returning HeaderEntry objects, read each time the menu
+    opens) the header is the whole list of devices: the menu shows all of them at the
+    top, on one line group each, while the tray keeps a single icon. A device's line
+    can be picked (its icon then goes to the tray) and each has its own pencil.
+
+    Without `entries` it is one device: `title` and `detail`.
 
     `edit` (called with the tray icon) adds a pencil button at the right of the title,
     dim until the mouse is over it; the classic menu cannot show it, so keep an
     ordinary item for it there (classic_only()).
 
     The classic menu (and anything else that does not know this class) sees one
-    disabled item "title: detail"."""
+    disabled item "title: detail" per device, joined by "; "."""
 
-    def __init__(self, title: Callable[[], str], detail: Callable[[], str] = lambda: "",
-                 edit: Optional[Callable[[object], None]] = None, **kwargs):
+    def __init__(self, title: Callable[[], str] = lambda: "",
+                 detail: Callable[[], str] = lambda: "",
+                 edit: Optional[Callable[[object], None]] = None,
+                 entries: Optional[Callable[[], Sequence[HeaderEntry]]] = None,
+                 **kwargs):
         self._title, self._detail = title, detail
+        self._entries = entries
         self.edit = edit
 
         def text(_item):
-            t, d = self.title(), self.detail()
-            return f"{t}: {d}" if d else t
+            es = self.entry_list()
+            if not es:
+                return self.title()
+            return "; ".join(f"{e.title}: {e.detail}" if e.detail else e.title for e in es)
 
         kwargs.setdefault("enabled", False)
         super().__init__(text, None, **kwargs)
@@ -289,6 +325,17 @@ class HeaderItem(Item):
 
     def detail(self) -> str:
         return str(self._detail() or "")
+
+    def entry_list(self) -> List[HeaderEntry]:
+        """The devices to show, as read now. Without `entries`, the one device of
+        `title` / `detail` (and `edit`), which is also what a header of "no devices"
+        is: one line, nothing to pick."""
+        if self._entries is not None:
+            out: List[HeaderEntry] = []
+            for e in self._entries() or ():
+                out.append(e if isinstance(e, HeaderEntry) else HeaderEntry(str(e)))
+            return out
+        return [HeaderEntry(self.title(), self.detail(), edit=self.edit)]
 
 
 def classic_only(item: Item) -> Item:
@@ -513,13 +560,14 @@ class _Style:
     def __init__(self, tk_font, root, families: set, scale: float, light: bool):
         self.scale = scale
         self.px = lambda v: max(1, round(v * scale))
-        text = next((f for f in TEXT_FONTS if f in families), "TkDefaultFont")
         self.icon_family = next((f for f in ICON_FONTS if f in families), None)
-        if text == "TkDefaultFont":
-            self.font = tk_font.nametofont("TkDefaultFont").copy()
-            self.font.configure(size=-self.px(TEXT_PX))
-        else:
-            self.font = tk_font.Font(root, family=text, size=-self.px(TEXT_PX))
+        # The text font is the system UI font (Microsoft YaHei UI on a Chinese
+        # Windows): it is the one Windows itself draws menus with, it has every
+        # Chinese glyph, and it is never italic. TkDefaultFont is that font already
+        # at the size Windows asks for, so it is used as it is rather than asking
+        # for an English-only family that Tk would then have to substitute.
+        self.font = tk_font.nametofont("TkDefaultFont").copy()
+        self.font.configure(slant="roman", weight="normal")
         glyph_family = self.icon_family or self.font.actual("family")
         self.check_font = tk_font.Font(root, family=glyph_family, size=-self.px(CHECK_PX))
         self.chevron_font = tk_font.Font(root, family=glyph_family, size=-self.px(CHEVRON_PX))
@@ -537,10 +585,11 @@ class _Row:
         self.kind = kind            # "item", "sep", "counter" or "header"
         self.item = item
         self.text = ""
-        self.title = ""             # a header: its title and detail ...
+        self.title = ""             # a header of one device: its title and detail ...
         self.detail = ""
-        self.lines: List[Tuple[str, bool]] = []   # ... wrapped: (text, is the detail)
-        self.edit = None            # a header's pencil button: its action
+        self.lines: List[Tuple[str, bool]] = []   # ... and every device's, wrapped
+        self.entries: List[HeaderEntry] = []      # a header: the devices it lists
+        self.edit = None            # a header's own pencil button: its action
         self.checked: Optional[bool] = None
         self.enabled = True
         self.submenu = None
@@ -550,7 +599,8 @@ class _Row:
     @property
     def selectable(self) -> bool:
         if self.kind == "header":
-            return self.edit is not None          # only its pencil button
+            # its devices (picking one moves its icon to the tray) and their pencils
+            return any(e.action is not None or e.edit is not None for e in self.entries)
         return self.kind != "sep" and self.enabled
 
 
@@ -569,10 +619,14 @@ def build_rows(menu) -> List[_Row]:
             row.enabled = False
             row.edit = it.edit
             try:
-                row.title, row.detail = it.title(), it.detail()
+                row.entries = it.entry_list()
             except Exception as e:
                 log.warning("menu header: %s", e)
-            row.text = f"{row.title}: {row.detail}" if row.detail else row.title
+            if not row.entries:
+                row.entries = [HeaderEntry("")]
+            row.title, row.detail = row.entries[0].title, row.entries[0].detail
+            row.text = "; ".join(f"{e.title}: {e.detail}" if e.detail else e.title
+                                 for e in row.entries)
             rows.append(row)
             continue
         row = _Row("counter" if isinstance(it, CounterItem) else "item", it)
@@ -614,15 +668,32 @@ def layout(rows: List[_Row], style: _Style, measure_text, measure_glyph) -> Tupl
         if row.kind == "sep":
             row.h = sep_h
         elif row.kind == "header":
-            title_w = header_w - (px(EDIT_GAP) + px(BUTTON_W) if row.edit is not None else 0)
-            row.lines = [(t, False) for t in wrap(row.title, title_w, measure_text)]
-            if row.detail:
-                row.lines += [(t, True) for t in wrap(row.detail, header_w, measure_text)]
+            layout_header(row, header_w, style, measure_text)
             row.h = header_height(row, style)
         else:
             row.h = counter_h if row.kind == "counter" else item_h
         y += row.h
     return width, y + px(PAD_Y)
+
+
+def layout_header(row: _Row, room: int, style: _Style, measure_text) -> None:
+    """Wrap each device's name and detail and stack them, one line group each."""
+    px = style.px
+    y, lines = row.y + px(HEADER_PAD_T), []
+    for i, e in enumerate(row.entries):
+        if i:
+            y += px(HEADER_ENTRY_GAP)
+        e.top = y
+        # a pencil sits at the right, level with the first line: its name wraps sooner
+        title_w = room - (px(EDIT_GAP) + px(BUTTON_W) if e.edit is not None else 0)
+        e.lines = [(t, False) for t in wrap(e.title, title_w, measure_text)]
+        if e.detail:
+            e.lines += [(t, True) for t in wrap(e.detail, room, measure_text)]
+        gap = px(HEADER_LINE_GAP) if e.detail and len(e.lines) > 1 else 0
+        e.h = style.line * len(e.lines) + gap
+        lines += e.lines
+        y += e.h
+    row.lines = lines
 
 
 def header_text_width(width: int, style: _Style) -> int:
@@ -633,36 +704,71 @@ def header_text_width(width: int, style: _Style) -> int:
 
 
 def header_height(row: _Row, style: _Style) -> int:
-    """Padding, the lines (a small gap before the detail) and a separator below."""
+    """Padding, every device's lines (a small gap before its detail), the gaps between
+    devices, and a separator below."""
     px = style.px
-    gap = px(HEADER_LINE_GAP) if any(d for _t, d in row.lines) and len(row.lines) > 1 else 0
-    return (px(HEADER_PAD_T) + style.line * len(row.lines) + gap + px(HEADER_PAD_B)
-            + px(SEP_MARGIN_Y) * 2 + px(1))
+    return (px(HEADER_PAD_T) + sum(e.h for e in row.entries)
+            + px(HEADER_ENTRY_GAP) * max(0, len(row.entries) - 1)
+            + px(HEADER_PAD_B) + px(SEP_MARGIN_Y) * 2 + px(1))
 
 
-def header_line_tops(row: _Row, style: _Style) -> List[int]:
-    """The top of each of a header's lines, in panel coordinates."""
+def entry_line_tops(entry: HeaderEntry, style: _Style) -> List[int]:
+    """The top of each of one device's lines, in panel coordinates."""
     px = style.px
-    y, tops, seen_detail = row.y + px(HEADER_PAD_T), [], False
-    for _text, is_detail in row.lines:
+    tops: List[int] = []
+    y, seen_detail = entry.top, False
+    for _text, is_detail in entry.lines:
         if is_detail and not seen_detail:
             seen_detail = True
-            if tops:
+            if y != entry.top:
                 y += px(HEADER_LINE_GAP)
         tops.append(y)
         y += style.line
     return tops
 
 
-def edit_box(row: _Row, width: int, style: _Style) -> Tuple[int, int, int, int]:
-    """A header's pencil button, in panel coordinates: at the right, level with the
-    first line of the title."""
+def header_line_tops(row: _Row, style: _Style) -> List[int]:
+    """The top of each of a header's lines, in panel coordinates (every device's)."""
+    return [top for e in row.entries for top in entry_line_tops(e, style)]
+
+
+def entry_edit_box(entry: HeaderEntry, width: int, style: _Style) -> Tuple[int, int, int, int]:
+    """A device's pencil button, in panel coordinates: at the right, level with the
+    first line of its name."""
     px = style.px
     right = width - px(ITEM_MARGIN_X) - px(ITEM_PAD_R) + px(BUTTON_W) // 4
     bw, bh = px(BUTTON_W), px(BUTTON_H)
-    mid = header_line_tops(row, style)[0] + style.line // 2
+    mid = entry.top + style.line // 2
     top = mid - bh // 2
     return right - bw, top, right, top + bh
+
+
+def edit_box(row: _Row, width: int, style: _Style) -> Tuple[int, int, int, int]:
+    """The pencil of the header's first device (one-device headers have only that one)."""
+    return entry_edit_box(row.entries[0], width, style)
+
+
+def header_target(row: _Row, part: Optional[str]) -> Tuple[Optional[HeaderEntry], Optional[str]]:
+    """(device, "edit" or "entry") for a part of a header row; (None, None) when the
+    part names nothing. A part without a number ("keyboard", or the part the mouse
+    leaves) is the first device that can be picked."""
+    if part in ("edit", "entry"):
+        e = row.entries[0] if row.entries else None
+        return (e, part) if e is not None else (None, None)
+    if part and part.startswith("edit:"):
+        try:
+            return row.entries[int(part[5:])], "edit"
+        except (ValueError, IndexError):
+            return None, None
+    if part and part.startswith("entry:"):
+        try:
+            return row.entries[int(part[6:])], "entry"
+        except (ValueError, IndexError):
+            return None, None
+    for e in row.entries:
+        if e.action is not None:
+            return e, "entry"
+    return None, None
 
 
 def counter_width(item: CounterItem, style: _Style, measure_text) -> int:
@@ -946,9 +1052,23 @@ class FlyoutHost:
         if not row.selectable:
             return
         if row.kind == "header":
-            edit, icon = row.edit, self._icon
-            self.close()
-            threading.Thread(target=self._run_edit, args=(edit, icon), daemon=True).start()
+            entry, what = header_target(row, part)
+            if entry is None:
+                return
+            icon = self._icon
+            if what == "edit":
+                fn = entry.edit
+                if fn is None:
+                    return
+                self.close()
+                threading.Thread(target=self._run_edit, args=(fn, icon), daemon=True).start()
+            else:
+                fn = entry.action
+                if fn is None:
+                    return
+                self.close()
+                # picking a device moves its icon into the tray: not in this thread
+                threading.Thread(target=self._run_action, args=(fn,), daemon=True).start()
             return
         if row.kind == "counter":
             if part in ("minus", "plus"):
@@ -966,6 +1086,13 @@ class FlyoutHost:
     def _run_edit(edit, icon) -> None:
         try:
             edit(icon)
+        except Exception as e:
+            log.exception("menu header: %s", e)
+
+    @staticmethod
+    def _run_action(action) -> None:
+        try:
+            action()
         except Exception as e:
             log.exception("menu header: %s", e)
 
@@ -1186,15 +1313,27 @@ class _Panel:
                                     y + px(1) - 1, outline="", fill=c["separator"])
                 continue
             if row.kind == "header":
-                for (text, is_detail), top in zip(row.lines, header_line_tops(row, st)):
-                    cv.create_text(x_text, top, text=text, font=st.font,
-                                   fill=c["muted"] if is_detail else c["text"], anchor="nw")
-                if row.edit is not None:
-                    x0, y0, x1, y1 = edit_box(row, self.w, st)
-                    lit = self.hover == self.rows.index(row) and self.part in ("edit", "keyboard")
-                    cv.create_text((x0 + x1) // 2, (y0 + y1) // 2, text=st.glyph(EDIT),
-                                   font=st.button_font, fill=c["text"] if lit else c["faint"],
-                                   anchor="center")
+                index = self.rows.index(row)
+                for e in row.entries:
+                    first_mid = e.top + st.line // 2
+                    if e.current:                  # the icon in the tray is this one
+                        cv.create_text(x_check + px(CHECK_COLUMN) // 2, first_mid,
+                                       text=st.glyph(CHECK), font=st.check_font,
+                                       fill=c["text"], anchor="center")
+                    for (text, is_detail), top in zip(e.lines, entry_line_tops(e, st)):
+                        cv.create_text(x_text, top, text=text, font=st.font,
+                                       fill=c["muted"] if is_detail else c["text"], anchor="nw")
+                    if e.edit is not None:
+                        x0, y0, x1, y1 = entry_edit_box(e, self.w, st)
+                        lit = self.hover == index and self.part == f"edit:{row.entries.index(e)}"
+                        cv.create_text((x0 + x1) // 2, (y0 + y1) // 2, text=st.glyph(EDIT),
+                                       font=st.button_font, fill=c["text"] if lit else c["faint"],
+                                       anchor="center")
+                # a thin line between the devices, and one under the last
+                for i, e in enumerate(row.entries[:-1]):
+                    y = e.top + e.h + px(HEADER_ENTRY_GAP) // 2
+                    cv.create_rectangle(px(SEP_MARGIN_X), y, self.w - px(SEP_MARGIN_X) - 1,
+                                        y + px(1) - 1, outline="", fill=c["separator"])
                 y = row.y + row.h - px(SEP_MARGIN_Y) - px(1)
                 cv.create_rectangle(px(SEP_MARGIN_X), y, self.w - px(SEP_MARGIN_X) - 1,
                                     y + px(1) - 1, outline="", fill=c["separator"])
@@ -1252,9 +1391,15 @@ class _Panel:
                 if not row.selectable:
                     return None, None
                 if row.kind == "header":
-                    x0, y0, x1, y1 = edit_box(row, self.w, self.style)
-                    if x0 <= lx < x1 and y0 <= ly < y1:
-                        return i, "edit"
+                    for j, e in enumerate(row.entries):
+                        if e.edit is None:
+                            continue
+                        x0, y0, x1, y1 = entry_edit_box(e, self.w, self.style)
+                        if x0 <= lx < x1 and y0 <= ly < y1:
+                            return i, f"edit:{j}"
+                    for j, e in enumerate(row.entries):
+                        if e.action is not None and e.top <= ly < e.top + e.h:
+                            return i, f"entry:{j}"
                     return None, None
                 if row.kind == "counter":
                     minus, plus, _v = self._counter_boxes(row)
@@ -1274,19 +1419,29 @@ class _Panel:
 
     def _pencil_lit(self) -> bool:
         return (self.hover is not None and self.rows[self.hover].kind == "header"
-                and self.part in ("edit", "keyboard"))
+                and bool(self.part) and self.part.startswith("edit:"))
 
     def move_hover(self, delta: int) -> None:
-        """Keyboard: the next / previous item that can be chosen."""
-        sel = [i for i, r in enumerate(self.rows) if r.selectable]
-        if not sel:
+        """Keyboard: the next / previous item that can be chosen (a header's devices
+        count one by one, so the arrow keys reach every device)."""
+        spots: List[Tuple[int, str]] = []
+        for i, r in enumerate(self.rows):
+            if r.kind == "header":
+                for j, e in enumerate(r.entries):
+                    if e.action is not None:
+                        spots.append((i, f"entry:{j}"))
+                    if e.edit is not None:
+                        spots.append((i, f"edit:{j}"))
+            elif r.selectable:
+                spots.append((i, "keyboard"))
+        if not spots:
             return
-        cur = self.hover if self.hover is not None else self.child_row
-        if cur not in sel:
-            nxt = sel[0] if delta > 0 else sel[-1]
-        else:
-            nxt = sel[(sel.index(cur) + delta) % len(sel)]
-        self.set_hover(nxt, "keyboard")
+        cur = None if self.hover is None else (self.hover, self.part or "keyboard")
+        if cur is not None and self.rows[cur[0]].kind != "header":
+            cur = (cur[0], "keyboard")
+        nxt = (spots[(spots.index(cur) + delta) % len(spots)]
+               if cur in spots else spots[0 if delta > 0 else -1])
+        self.set_hover(nxt[0], nxt[1])
 
     def highlight_box(self) -> Optional[Tuple[int, int, int, int]]:
         """What the highlight covers now, in panel coordinates, or None."""
@@ -1298,7 +1453,14 @@ class _Panel:
             return None
         px = self.style.px
         if row.kind == "header":
-            return edit_box(row, self.w, self.style)
+            entry, what = header_target(row, self.part)
+            if entry is None:
+                return None
+            if what == "edit":
+                return entry_edit_box(entry, self.w, self.style)
+            pad = px(2)
+            return (px(ITEM_MARGIN_X), entry.top - pad,
+                    self.w - px(ITEM_MARGIN_X), entry.top + entry.h + pad)
         if row.kind == "counter" and self.part != "keyboard":
             if self.part not in ("minus", "plus"):
                 return None

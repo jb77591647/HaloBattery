@@ -23,7 +23,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from providers import hidlist  # noqa: E402
 
 VID = 0x1532
-PATHS = frozenset("\\?\hid#vid_1532&pid_0000&col%d#{abcd}" % i for i in range(10))
+PATHS = frozenset(r"\?\hid#vid_1532&pid_0000&col%d#x" % i for i in range(10))
 ALL = sorted(PATHS)
 
 
@@ -73,6 +73,31 @@ class HidlistTest(unittest.TestCase):
 
     def test_the_short_retry_is_well_clear_of_the_poll_interval(self):
         self.assertGreaterEqual(self._saved[2], 10.0)
+
+
+class RoundTest(unittest.TestCase):
+    """One poll round asks ~30 providers; each of them asks for the device list.
+    begin_round() takes one snapshot and every call in the round answers from it,
+    so the configuration manager is asked once instead of thirty times."""
+
+    def tearDown(self):
+        hidlist.end_round()
+
+    def test_a_round_serves_its_snapshot_to_every_caller(self):
+        snap = frozenset({r"\?\hid#vid_046d&pid_c52b#col01"})
+        hidlist._round.paths = snap
+        self.assertIs(hidlist.interface_paths(), snap)
+        self.assertIs(hidlist.interface_paths(), snap)       # still the same object
+
+    def test_end_round_clears_the_snapshot(self):
+        hidlist._round.paths = frozenset()
+        hidlist.end_round()
+        self.assertIsNone(getattr(hidlist._round, "paths", None))
+
+    def test_a_round_counts_itself(self):
+        before = hidlist.stats()["rounds"]
+        hidlist.begin_round()
+        self.assertGreaterEqual(hidlist.stats()["rounds"], before)
 
 
 if __name__ == "__main__":

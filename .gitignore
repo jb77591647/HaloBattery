@@ -8,7 +8,22 @@ venv/
 # PyInstaller (scripts/build_exe.bat)
 build/
 dist/
+build3/
+dist3/
 *.spec
+
+# Release bundles staged by scripts/build_exe.bat
+HaloBattery-*/
+HaloBattery-*.zip
+
+# Rust rewrite's build output
+halo-rs/target/
+
+# Slint feasibility spike (throwaway, kept on disk only)
+spike-slint/
+
+# Local agent data
+.workbuddy/
 
 # Diagnostics and logs (written to %APPDATA%\HaloBattery, but just in case)
 *.log

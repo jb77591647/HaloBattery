@@ -19,10 +19,13 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from test_hide_rename import FakeTrayIcon, HideRenameTestCase, hb, make_app  # noqa: E402
 from providers.base import DeviceStatus  # noqa: E402
-from halo import icons  # noqa: E402
+from halo import i18n, icons  # noqa: E402
 
 REAL_DEVICE_ICON = hb.DeviceIcon          # setUp swaps it for the fake one
 KEY = "razer:00c8:1"
+
+# The menu labels the tests look up, as the app shows them.
+PREFS = i18n.tr("Preferences")
 
 
 def mouse(level, charging=False, online=True, key=KEY, name="Viper", approx="", wake=False):
@@ -97,8 +100,8 @@ class NumberSettingTests(HideRenameTestCase):
 
     def test_menu_toggles(self):
         app = make_app()
-        prefs = item(app.build_menu(None), "Preferences").submenu
-        entry = item(prefs, "Percentage in the icon")
+        prefs = item(app.build_menu(None), PREFS).submenu
+        entry = item(prefs, "图标显示百分比")
         self.assertFalse(entry.checked)
         entry(FakeTrayIcon())
         self.assertTrue(app.cfg["percent_in_icon"])
@@ -119,7 +122,7 @@ class QuietTests(HideRenameTestCase):
         self.assertEqual(len(app.held), 1)
         self.game(False)
         app.flush_held()
-        self.assertEqual(app.notes, ["Viper: 15% left. Time to charge."])
+        self.assertEqual(app.notes, ["Viper：剩余 15%。该充电了。"])
         self.assertEqual(app.held, {})
 
     def test_one_held_alert_per_device_and_kind(self):
@@ -134,7 +137,7 @@ class QuietTests(HideRenameTestCase):
         self.game(False)
         app.flush_held()
         self.assertEqual(sorted(app.notes),
-                         ["Viper is fully charged.", "Viper: 12% left. Time to charge."])
+                         ["Viper 已充满。", "Viper：剩余 12%。该充电了。"])
 
     def test_low_alert_is_dropped_when_it_was_charged_meanwhile(self):
         app = make_app({"low": 20})
@@ -186,7 +189,7 @@ class QuietTests(HideRenameTestCase):
 
     def test_menu_toggles(self):
         app = make_app()
-        entry = item(item(app.build_menu(None), "Preferences").submenu, "Quiet while gaming")
+        entry = item(item(app.build_menu(None), PREFS).submenu, "游戏时静默")
         self.assertTrue(entry.checked)
         entry(FakeTrayIcon())
         self.assertFalse(app.cfg["quiet_fullscreen"])
@@ -348,7 +351,7 @@ class StatusFileTests(HideRenameTestCase):
     def test_turning_off_removes_the_file(self):
         app = make_app({"status_file": True})
         app.write_status([mouse(67)])
-        entry = item(item(app.build_menu(None), "Preferences").submenu, "Status file for other apps")
+        entry = item(item(app.build_menu(None), PREFS).submenu, "为其他程序生成状态文件")
         self.assertTrue(entry.checked)
         entry(FakeTrayIcon())
         self.assertFalse(os.path.exists(self.path))

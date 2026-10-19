@@ -289,7 +289,7 @@ class NotesTests(unittest.TestCase):
 
     def test_subtitle(self):
         self.assertEqual(whatsnew.subtitle("1.14.0", "2026-10-20T10:00:00Z"),
-                         "Updated from 1.14.0  ·  20 October 2026")
+                         "从 1.14.0 更新  ·  2026 年 10 月 20 日")
         self.assertEqual(whatsnew.subtitle("", "bad"), "")
 
     def test_window_leaves_the_summary_out(self):
@@ -459,9 +459,9 @@ class AppUpdateTests(unittest.TestCase):
         return app
 
     def test_menu_item_text(self):
-        self.assertEqual(hb.update_item_text("1.15.0", True), "Update to v1.15.0")
-        self.assertEqual(hb.update_item_text("1.15.0", False), "Download v1.15.0…")
-        self.assertEqual(hb.update_item_text("1.15.0", True, 42), "Downloading v1.15.0… 42%")
+        self.assertEqual(hb.update_item_text("1.15.0", True), "更新到 v1.15.0")
+        self.assertEqual(hb.update_item_text("1.15.0", False), "下载 v1.15.0…")
+        self.assertEqual(hb.update_item_text("1.15.0", True, 42), "正在下载 v1.15.0… 42%")
 
     def test_manual_check_says_up_to_date(self):
         app = self.app()
@@ -469,7 +469,7 @@ class AppUpdateTests(unittest.TestCase):
         with mock.patch.object(hb, "save_config", lambda cfg: None), \
                 mock.patch.object(hb.updates, "fetch_latest", lambda cur: rel):
             app.check_update(manual=True)
-        self.assertEqual(app.notes, [f"You have the latest version (v{hb.VERSION})."])
+        self.assertEqual(app.notes, [f"已经是最新版本（v{hb.VERSION}）。"])
         self.assertIsNone(app.update)
 
     def test_manual_check_repeats_the_offer_and_reports_errors(self):
@@ -480,7 +480,7 @@ class AppUpdateTests(unittest.TestCase):
             app.check_update(manual=False)
             self.assertEqual(app.notes, [])               # already told about 99.0.0
             app.check_update(manual=True)
-        self.assertIn("Update to v99.0.0", app.notes[0])
+        self.assertIn("更新到 v99.0.0", app.notes[0])
         self.assertIs(app.update, rel)
 
         def offline(cur):
@@ -489,7 +489,7 @@ class AppUpdateTests(unittest.TestCase):
         with mock.patch.object(hb, "save_config", lambda cfg: None), \
                 mock.patch.object(hb.updates, "fetch_latest", offline):
             app.check_update(manual=True)
-        self.assertEqual(app.notes[-1], "Could not check for updates: offline")
+        self.assertEqual(app.notes[-1], "检查更新失败：offline")
 
     def test_from_source_the_release_page_opens(self):
         app = self.app(install_ok=False)
