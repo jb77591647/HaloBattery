@@ -27,6 +27,29 @@ pub struct Collection {
     pub usage: u16,
     pub input_len: u16,
     pub output_len: u16,
+    /// `HidD_GetProductString`: "USB Receiver", "G Pro Wireless", ...
+    pub product: String,
+}
+
+impl Collection {
+    /// The receiver's device instance, taken from the interface path.
+    ///
+    /// Two Unifying receivers are both `C52B`, so the product id cannot tell
+    /// them apart - the instance segment can:
+    /// `\?\hid#vid_046d&pid_c52b&mi_02#7&1234abcd&0&0000#{...}`. The trailing
+    /// `&0000` is the *collection* number and has to go: one interface hands
+    /// out `&0&0000` for its first collection and `&0&0001` for the next, which
+    /// is exactly how a receiver's two HID++ collections differ. Keeping it
+    /// split one receiver into two groups, and the group holding only the long
+    /// collection could not read the empty slots' error replies.
+    pub fn instance(&self) -> String {
+        let parts: Vec<&str> = self.path.split('#').collect();
+        let inst = parts.get(2).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+        match inst.rsplit_once('&') {
+            Some((head, _collection)) => head.to_string(),
+            None => inst,
+        }
+    }
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -59,7 +82,7 @@ fn parse_path(path: &str) -> (Option<u16>, Option<u16>, i32) {
     (vid, pid, mi)
 }
 
-fn hid_caps(path: &str) -> Option<(u16, u16, u16, u16)> {
+fn hid_caps(path: &str, want_product: bool) -> Option<(u16, u16, u16, u16, String)> {
     unsafe {
         let w = wide(path);
         let handle = CreateFileW(
@@ -72,30 +95,52 @@ fn hid_caps(path: &str) -> Option<(u16, u16, u16, u16)> {
             None,
         )
         .ok()?;
+
+        // The product string is what tells a receiver apart from a plain cabled
+        // device when its product id is not in the known table. It costs one
+        // more IOCTL per collection, so only the callers that need it ask.
+        let product = if want_product {
+            let mut name = [0u16; 128];
+            if HidD_GetProductString(
+                handle,
+                name.as_mut_ptr() as *mut _,
+                (name.len() * size_of::<u16>()) as u32,
+            ) {
+                let end = name.iter().position(|&c| c == 0).unwrap_or(0);
+                String::from_utf16_lossy(&name[..end]).trim().to_string()
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+
         let mut preparsed = PHIDP_PREPARSED_DATA(0);
         if !HidD_GetPreparsedData(handle, &mut preparsed) {
             let _ = windows::Win32::Foundation::CloseHandle(handle);
-            return None;
+            return Some((0, 0, 0, 0, product));
         }
         let mut caps = HIDP_CAPS::default();
         let status = HidP_GetCaps(preparsed, &mut caps);
         let _ = HidD_FreePreparsedData(preparsed);
         let _ = windows::Win32::Foundation::CloseHandle(handle);
         if status != NTSTATUS(HIDP_STATUS_SUCCESS) {
-            return None;
+            return Some((0, 0, 0, 0, product));
         }
         Some((
             caps.UsagePage,
             caps.Usage,
             caps.InputReportByteLength,
             caps.OutputReportByteLength,
+            product,
         ))
     }
 }
 
-/// Every present HID collection of one vendor. Collections whose caps cannot be
-/// read are still returned with zero lengths, so the caller can decide.
-pub fn enumerate(vid: u16) -> Vec<Collection> {
+/// Every present HID collection, or only one vendor's when `vid` is given.
+/// Collections whose caps cannot be read are still returned with zero lengths,
+/// so the caller can decide.
+fn enumerate_inner(vid: Option<u16>, want_product: bool) -> Vec<Collection> {
     let mut out = Vec::new();
     unsafe {
         let Ok(set) = SetupDiGetClassDevsW(
@@ -130,24 +175,43 @@ pub fn enumerate(vid: u16) -> Vec<Collection> {
             }
             let path = read_wide((*detail).DevicePath.as_ptr());
             let (pvid, ppid, mi) = parse_path(&path);
-            if pvid != Some(vid) {
+            let Some(found_vid) = pvid else { continue };
+            if vid.is_some_and(|want| want != found_vid) {
                 continue;
             }
-            let (usage_page, usage, input_len, output_len) = hid_caps(&path).unwrap_or((0, 0, 0, 0));
+            let (usage_page, usage, input_len, output_len, product) =
+                hid_caps(&path, want_product).unwrap_or((0, 0, 0, 0, String::new()));
             out.push(Collection {
                 path,
-                vid,
+                vid: found_vid,
                 pid: ppid.unwrap_or(0),
                 interface: mi,
                 usage_page,
                 usage,
                 input_len,
                 output_len,
+                product,
             });
         }
         let _ = SetupDiDestroyDeviceInfoList(set);
     }
     out
+}
+
+/// Every present HID collection of one vendor.
+pub fn enumerate(vid: u16) -> Vec<Collection> {
+    enumerate_inner(Some(vid), false)
+}
+
+/// One vendor's collections, with the product string filled in. Logitech needs
+/// it to spot receivers whose product id is not in the known table.
+pub fn enumerate_with_product(vid: u16) -> Vec<Collection> {
+    enumerate_inner(Some(vid), true)
+}
+
+/// Every present HID collection, whatever the vendor (`--scan`).
+pub fn enumerate_all() -> Vec<Collection> {
+    enumerate_inner(None, true)
 }
 
 /// An open collection. Reads and writes carry a timeout, so a device that went
@@ -183,8 +247,10 @@ impl Hid {
             Some(Hid {
                 handle,
                 event,
-                in_len: in_len.max(64) as u32,
-                out_len: out_len.max(17) as u32,
+                // Used as given: a short HID++ collection only accepts its own
+                // 7-byte report, so padding a write up to 17 or 20 would fail.
+                in_len: in_len.max(1) as u32,
+                out_len: out_len.max(1) as u32,
             })
         }
     }

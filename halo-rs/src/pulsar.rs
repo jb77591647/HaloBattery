@@ -169,6 +169,7 @@ impl Pulsar {
                         kind: Kind::Mouse,
                         source: Source::Hid,
                         stale: false,
+                        approx: String::new(),
                     });
                 }
                 None => {
@@ -185,6 +186,7 @@ impl Pulsar {
                             kind: Kind::Mouse,
                             source: Source::Hid,
                             stale: true,
+                            approx: String::new(),
                         });
                     }
                 }
@@ -196,5 +198,15 @@ impl Pulsar {
         self.never.retain(|k, _| seen.contains(k));
         self.ever.retain(|k| seen.contains(k));
         out
+    }
+}
+
+impl crate::provider::Provider for Pulsar {
+    fn name(&self) -> &'static str {
+        "pulsar"
+    }
+
+    fn poll(&mut self) -> Vec<Device> {
+        Pulsar::poll(self)
     }
 }

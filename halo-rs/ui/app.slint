@@ -17,6 +17,9 @@ export struct DeviceRow {
     level: int,
     charging: bool,
     stale: bool,
+    /// A device that only reports a coarse level sends "约 50%（良好）" here;
+    /// it is shown instead of the percentage.
+    approx: string,
 }
 
 component BatteryBar inherits Rectangle {
@@ -107,7 +110,7 @@ component DeviceCard inherits Rectangle {
     Text {
         x: 38px;
         y: 10px;
-        width: parent.width - 38px - 58px;
+        width: parent.width - 38px - 108px;
         height: 18px;
         text: device.name;
         color: device.stale ? #6E6E6E : #1A1A1A;
@@ -118,11 +121,11 @@ component DeviceCard inherits Rectangle {
     }
 
     Text {
-        x: parent.width - 58px;
+        x: parent.width - 104px;
         y: 10px;
-        width: 44px;
+        width: 92px;
         height: 18px;
-        text: "\{device.level}%";
+        text: device.approx != "" ? device.approx : "\{device.level}%";
         color: device.stale ? #7A7A7A : (device.charging ? #0F7B0F : (device.level <= 20 ? #C42B1C : #1A1A1A));
         font-size: 13px;
         font-weight: 500;

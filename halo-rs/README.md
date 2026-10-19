@@ -10,7 +10,10 @@ Python 版仍在仓库根目录，未改动，可继续使用。
 - 托盘常驻，左键单击弹出 / 收起浮窗，右键是原生菜单（显示设备 / 立即刷新 / 关于 / 退出）
 - 浮窗按 Fluent 布局显示每台设备：图标、名称、总线与状态、电量条、百分比
 - 电量低于 20% 用 Fluent 的警示红 `#C42B1C`，充电中为绿 `#0F7B0F`，休眠设备灰显
-- 蓝牙设备直接读 SetupAPI 的 `DEVPKEY_Bluetooth_Battery`（约 4 ms 一次）
+- 只报粗档位的设备（部分罗技耳机）显示「约 50%（良好）」而不是假精确的百分比
+- 蓝牙设备直接读 SetupAPI 的 `DEVPKEY_Bluetooth_Battery`（约 5 ms 一次）
+- **Logitech HID++ 2.0**：接收器 1–6 号槽位、有线 0xFF、0x1004/0x1000/0x1001/0x1F20 四个电量特征，
+  没有特征表的 HID++ 1.0 设备回落到 0x0D / 0x07 寄存器（只读）
 - Pulsar / ATK / VXE / Hitscan 无线鼠标走 HID 协议（帧格式 0x08 + 0x04）
 - 每 2 秒轮询一次；对从不应答的 HID 通道自动退避，稳态一轮约 5 ms
 
@@ -24,9 +27,11 @@ cargo build --release
 | 参数 | 作用 |
 |---|---|
 | 无 | 正常启动，托盘图标 |
-| `--probe` | 命令行打印设备与每轮耗时，不开窗口 |
+| `--scan` | 列出本机所有 HID 集合（vid/pid/usage/page/报告长度/产品名），移植新协议的第一步 |
+| `--probe` | 命令行打印每台设备与每个 provider 的耗时，不开窗口 |
+| `--probe --verbose` | 同上，外加各 provider 的诊断（为什么某台设备没出来） |
 | `--preview` | 正常轮询，但启动即展开浮窗显示真实设备（看真数据下的布局） |
-| `--demo` | 用示例数据预览浮窗布局（三行，含低电量与休眠灰显） |
+| `--demo` | 用示例数据预览浮窗布局（四行，含低电量、休眠灰显、粗档位） |
 | `--about` | 只打开「关于」对话框（验证 `AboutSlint` 署名渲染） |
 | `--bench` | 打印从启动到托盘图标就绪的耗时 |
 
@@ -35,16 +40,26 @@ cargo build --release
 ## 结构
 
 ```
-src/devices.rs   设备模型（kind / source / stale）与「两次轮询是否相同」的比较
-src/bt.rs        蓝牙：SetupAPI 枚举 BTHENUM + BTHLE，按 MAC 合并，音频服务判耳机
-src/hid.rs       HID 枚举与重叠 IO 读写（带真实超时，路径里直接解析 vid/pid）
-src/pulsar.rs    Pulsar 协议：17 字节帧、0x55 校验、静默退避
-src/main.rs      托盘、浮窗定位、DWM 圆角、失焦隐藏、轮询线程
-ui/app.slint     Fluent 浮窗 + 关于窗口 + 托盘菜单
-tools/shot.py    PrintWindow 抓窗口成 PNG（截图脚本本身要先声明 DPI 感知）
+src/provider.rs   Provider trait：一个厂商协议要实现的全部（poll + diagnostics）
+src/devices.rs    设备模型（kind / source / stale / approx）与「两次轮询是否相同」的比较
+src/bt.rs         蓝牙：SetupAPI 枚举 BTHENUM + BTHLE，按 MAC 合并，音频服务判耳机
+src/logitech.rs   Logitech HID++ 2.0 + 1.0 寄存器回落，接收器多槽位
+src/hid.rs        HID 枚举与重叠 IO 读写（带真实超时，路径里直接解析 vid/pid）
+src/pulsar.rs     Pulsar 协议：17 字节帧、0x55 校验、静默退避
+src/main.rs       托盘、浮窗定位、DWM 圆角、失焦隐藏、轮询线程
+ui/app.slint      Fluent 浮窗 + 关于窗口 + 托盘菜单
+tools/shot.py     PrintWindow 抓窗口成 PNG（脚本本身要先声明 DPI 感知）
 ```
 
-### 关于布局
+### 加一个协议
+
+1. 新建 `src/<vendor>.rs`，实现 `impl Provider for Xxx`（`poll(&mut self) -> Vec<Device>`）
+2. `main.rs` 的 `mod` 列表加一行，`all_providers()` 里 `Box::new(...)` 加一行
+3. `--scan` 看设备在哪个 vid/usage 上，`--probe --verbose` 看它为什么没出来
+
+不需要改 UI、轮询、托盘或布局。
+
+### 关于布局与定位
 
 浮窗内所有元素用**显式坐标**而不是嵌套 layout。Slint 的 `VerticalLayout`
 会把多余空间摊给子项，在 336px 定宽浮窗里表现为「整块内容被下推 ~40px」，
@@ -52,13 +67,18 @@ tools/shot.py    PrintWindow 抓窗口成 PNG（截图脚本本身要先声明 D
 `fit()`（Rust 侧 `set_size`）与 `height:`（slint 侧）必须保持同一套算式
 `100 + n * 64`。
 
-## 与 Python 版的差异（v0.1 范围）
+`place()` **自己算**窗口尺寸再夹取到屏幕内，不读 `window().size()`，也不用
+`window().scale_factor()`：前者在 `set_size` 之后还会返回上一帧的值，后者在窗口
+刚显示时返回 1.0。任一取值偏小，夹取就会放行一个越界的 y，窗口下半截落到屏幕外
+——DWM 不绘制屏幕外部分，看起来就是「界面被截断」。
 
-已移植：蓝牙、Pulsar 系鼠标、多设备同框、休眠灰显、失焦隐藏、单实例。
+## 与 Python 版的差异（v0.2 范围）
 
-**尚未移植**：其余 28 个厂商协议（Logitech HID++、Razer、SteelSeries、JBL、Xbox 等）。
-`src/devices.rs` 的 `Device` 和 `main.rs` 的轮询循环已经按「再加一个 provider」的方式
-写好，`--probe` 可以直接验新协议。
+已移植：蓝牙、**Logitech HID++ 2.0 + 1.0**、Pulsar 系鼠标、多设备同框、休眠灰显、
+粗档位显示、失焦隐藏、单实例。
+
+**尚未移植**：其余 28 个厂商协议（Razer、SteelSeries、JBL、Corsair、HyperX、Asus、
+Xbox / PlayStation / Switch 手柄等，见 `providers/__init__.py` 的清单）。
 
 其它暂缺：设置界面、开机自启、电量历史、重命名设备、托盘图标随电量变化。
 

@@ -11,6 +11,8 @@
 mod bt;
 mod devices;
 mod hid;
+mod logitech;
+mod provider;
 mod pulsar;
 
 use std::cell::RefCell;
@@ -19,32 +21,50 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use slint::{ModelRc, Timer, TimerMode, VecModel};
+use slint::{Model, ModelRc, Timer, TimerMode, VecModel};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, POINT};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::CreateMutexW;
-use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+use windows::Win32::UI::HiDpi::{
+    GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongW, SetForegroundWindow,
     SetWindowLongPtrW, GWL_EXSTYLE, SM_CXSCREEN, SM_CYSCREEN, WS_EX_TOOLWINDOW,
 };
 
 use devices::{Device, Source};
+use provider::Provider;
 
 slint::include_modules!();
 
 const POLL: Duration = Duration::from_millis(2000);
-const VERSION: &str = "0.1.0";
+const VERSION: &str = "0.2.0";
+
+/// Every vendor protocol the app knows, in poll order. Adding one is a line
+/// here plus a module - nothing else in the app has to change.
+fn all_providers() -> Vec<Box<dyn Provider>> {
+    vec![
+        Box::new(bt::Bluetooth::default()),
+        Box::new(logitech::Logitech::default()),
+        Box::new(pulsar::Pulsar::default()),
+    ]
+}
 
 fn main() {
     // Fluent sizes are in device-independent pixels; without per-monitor v2 the
     // compositor would bitmap-stretch the whole flyout on a scaled display.
-    let dpi_ok = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    // Fails with access-denied when a manifest already set it; harmless either way.
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--scan") {
+        scan();
+        return;
+    }
     if args.iter().any(|a| a == "--probe") {
-        probe();
+        probe(args.iter().any(|a| a == "--verbose"));
         return;
     }
     if args.iter().any(|a| a == "--demo") {
@@ -92,14 +112,14 @@ fn demo() {
     let ui = Flyout::new().expect("window");
     let rows = vec![
         row_for("HM-22", "headset", "蓝牙 · 已连接", 70, false, false),
-        row_for("8K 无线鼠标（Compx 接收器）", "mouse", "2.4G · 已连接", 55, false, false),
+        row_for("MX Master 3S", "mouse", "2.4G · 已连接", 55, false, false),
+        approx_row("Logitech G535", "headset", "2.4G · 已连接", 50, "约 50%（良好）"),
         row_for("K380 键盘", "keyboard", "蓝牙 · 未应答，显示上次读数", 12, false, true),
     ];
     ui.set_devices(ModelRc::new(VecModel::from(rows)));
     ui.set_updated("17:20:31".into());
-    place(&ui);
     ui.show().ok();
-    fit(&ui, 3);
+    place(&ui, 4);
     decorate_later(ui.as_weak());
     if let Some(h) = window_handle(&ui, w!("HaloBattery")) {
         unsafe {
@@ -122,52 +142,77 @@ fn row_for(name: &str, kind: &str, detail: &str, level: i32, charging: bool, sta
         level,
         charging,
         stale,
+        approx: "".into(),
     }
 }
 
-fn probe() {
+/// A row whose device only reports a coarse level (Logitech's older headsets).
+fn approx_row(name: &str, kind: &str, detail: &str, level: i32, approx: &str) -> DeviceRow {
+    DeviceRow {
+        approx: approx.into(),
+        ..row_for(name, kind, detail, level, false, false)
+    }
+}
+
+/// Every HID collection on the machine, whatever the vendor: what a new
+/// protocol needs before its first line of code.
+fn scan() {
+    let all = hid::enumerate_all();
+    println!("共 {} 个 HID 集合（144 个报告描述符读不到时会显示 0）\n", all.len());
+    println!("{:>4} {:>4}  {:<6} {:<6} {:<4} {:<5} {:<5} 产品名", "vid", "pid", "page", "usage", "mi", "in", "out");
+    for c in &all {
+        println!(
+            "{:04x} {:04x}  {:04x}   {:04x}   {:<4} {:<5} {:<5} {}",
+            c.vid, c.pid, c.usage_page, c.usage, c.interface, c.input_len, c.output_len, c.product
+        );
+    }
+}
+
+fn probe(verbose: bool) {
     unsafe {
-        use windows::Win32::UI::HiDpi::GetDpiForSystem;
         println!("DPI: system={}", GetDpiForSystem());
     }
-    let mut bt_provider = bt::Bluetooth::default();
-    let mut pulsar_provider = pulsar::Pulsar::default();
+    let mut providers = all_providers();
 
     for round in 1..=8 {
-        let t = Instant::now();
-        let mut list = bt_provider.poll();
-        let bt_ms = t.elapsed().as_secs_f64() * 1000.0;
-
-        let t = Instant::now();
-        list.extend(pulsar_provider.poll());
-        let hid_ms = t.elapsed().as_secs_f64() * 1000.0;
-
-        println!(
-            "第 {} 轮：蓝牙 {:.1} ms，HID {:.1} ms，共 {} 台",
-            round,
-            bt_ms,
-            hid_ms,
-            list.len()
-        );
-        if round == 1 {
-            for d in &list {
-                println!(
-                    "  {:<28} {:>3}%  {}  {}",
-                    d.name,
-                    d.level,
-                    d.source.as_str(),
-                    if d.stale {
-                        "未应答（上次读数）"
-                    } else if d.charging {
-                        "充电中"
-                    } else if d.online {
-                        "已连接"
-                    } else {
-                        "离线"
+        println!("第 {round} 轮");
+        let mut total = 0;
+        for p in providers.iter_mut() {
+            let t = Instant::now();
+            let list = p.poll();
+            total += list.len();
+            println!(
+                "  {:<10} {:>7.1} ms  {:>2} 台",
+                p.name(),
+                t.elapsed().as_secs_f64() * 1000.0,
+                list.len()
+            );
+            if round == 1 {
+                for d in &list {
+                    println!(
+                        "    {:<28} {:>3}%  {}  {}",
+                        d.name,
+                        d.level,
+                        d.source.as_str(),
+                        if d.stale {
+                            "未应答（上次读数）"
+                        } else if d.charging {
+                            "充电中"
+                        } else if d.online {
+                            "已连接"
+                        } else {
+                            "离线"
+                        }
+                    );
+                }
+                if verbose {
+                    for line in p.diagnostics() {
+                        println!("    {line}");
                     }
-                );
+                }
             }
         }
+        println!("  合计 {total} 台");
     }
 }
 
@@ -197,12 +242,14 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
         let wake = wake.clone();
         let weak = flyout.as_weak();
         std::thread::spawn(move || {
-            let mut bt_provider = bt::Bluetooth::default();
-            let mut pulsar_provider = pulsar::Pulsar::default();
+            let mut providers = all_providers();
             let mut last: Vec<Device> = Vec::new();
+            let mut last_count = 0usize;
             loop {
-                let mut list = bt_provider.poll();
-                list.extend(pulsar_provider.poll());
+                let mut list: Vec<Device> = Vec::new();
+                for p in providers.iter_mut() {
+                    list.extend(p.poll());
+                }
                 // online first, charging next, then by name
                 list.sort_by(|a, b| {
                     b.online
@@ -218,6 +265,10 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
                     let rows: Vec<DeviceRow> = list.iter().map(row_of).collect();
                     let count = rows.len();
                     let stamp = clock();
+                    // A row count change means a height change, and a taller
+                    // flyout can reach past the screen edge where it was placed.
+                    let grew = count != last_count;
+                    last_count = count;
                     let weak = weak.clone();
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(ui) = weak.upgrade() {
@@ -226,6 +277,9 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
                             ui.set_updated(stamp.into());
                             ui.set_busy(false);
                             fit(&ui, count);
+                            if grew && ui.window().is_visible() {
+                                place(&ui, count);
+                            }
                         }
                     });
                 }
@@ -250,7 +304,8 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
             if ui.window().is_visible() {
                 ui.hide().ok();
             } else {
-                place(&ui);
+                let rows = ui.get_devices().row_count();
+                place(&ui, rows);
                 ui.show().ok();
                 if let Some(h) = window_handle(&ui, w!("HaloBattery")) {
                     unsafe {
@@ -373,7 +428,8 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
         // `--preview` opens the real flyout with live data instead of hiding it,
         // so the poller -> model -> layout path can be looked at.
         wake.store(true, Ordering::SeqCst);
-        place(&flyout);
+        let rows = flyout.get_devices().row_count();
+        place(&flyout, rows);
         flyout.show()?;
         if let Some(h) = window_handle(&flyout, w!("HaloBattery")) {
             unsafe {
@@ -407,6 +463,7 @@ fn row_of(d: &Device) -> DeviceRow {
         level: d.level as i32,
         charging: d.charging,
         stale: d.stale,
+        approx: d.approx.clone().into(),
     }
 }
 
@@ -484,10 +541,23 @@ fn fit(ui: &impl slint::ComponentHandle, rows: usize) {
 
 /// Bottom-right of the cursor, kept on screen, the way the notification area
 /// flyouts open.
-fn place(ui: &impl slint::ComponentHandle) {
+///
+/// The size is computed rather than read back: `window().size()` still holds the
+/// previous frame's value for a moment after `set_size`, and a stale height
+/// passes the clamp below and lands the window half off screen - where DWM
+/// never draws it, so the flyout looked cut off.
+fn place(ui: &impl slint::ComponentHandle, rows: usize) {
     let window = ui.window();
-    let size = window.size();
-    let (w, h) = (size.width as i32, size.height as i32);
+    let logical = (336.0, 100.0 + rows.max(1) as f32 * 64.0);
+    window.set_size(slint::LogicalSize::new(logical.0, logical.1));
+
+    // window().scale_factor() still reports 1.0 for a moment after the window is
+    // created, even though the layout is already using the monitor's scale; the
+    // system DPI is right immediately.
+    let scale = unsafe { GetDpiForSystem() } as f32 / 96.0;
+    let w = (logical.0 * scale).round() as i32;
+    let h = (logical.1 * scale).round() as i32;
+
     let mut point = POINT::default();
     if unsafe { GetCursorPos(&mut point) }.is_err() {
         return;

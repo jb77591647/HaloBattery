@@ -85,17 +85,29 @@ def grab(title: str) -> Image.Image:
     return Image.frombuffer("RGBA", (w, h), buf, "raw", "BGRA", 0, 1).convert("RGB")
 
 
+def drawn(img: "Image.Image") -> bool:
+    """False for a frame that is still half-painted.
+
+    A window that was just resized answers PrintWindow with the old content in
+    the top part and an uninitialised (black) surface below it. Checking the
+    colour count alone does not catch that: the top half has plenty of colours.
+    """
+    w, h = img.size
+    small = img.convert("L").resize((max(w // 8, 1), max(h // 8, 1)))
+    pixels = list(small.getdata())
+    dark = sum(1 for p in pixels if p < 8)
+    return dark / len(pixels) < 0.01
+
+
 if __name__ == "__main__":
     import time
 
     title = sys.argv[1] if len(sys.argv) > 1 else "HaloBattery"
     out = sys.argv[2] if len(sys.argv) > 2 else "shot.png"
-    # A window that was just resized answers PrintWindow with a plain surface for
-    # a frame or two, so keep asking until something is actually drawn.
-    for attempt in range(12):
+    for attempt in range(16):
         img = grab(title)
         colors = img.getcolors(maxcolors=1 << 20) or []
-        if len(colors) > 8:
+        if len(colors) > 8 and drawn(img):
             break
         time.sleep(0.4)
     img.save(out)

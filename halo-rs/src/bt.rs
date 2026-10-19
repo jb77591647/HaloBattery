@@ -150,34 +150,48 @@ fn is_hex(b: u8) -> bool {
 
 /// The device's MAC: the root node names it (`DEV_<MAC>`), the service nodes
 /// carry it at the end (`...&0&<MAC>_C00000000`).
+///
+/// Both shapes are matched explicitly. Scanning for any run of 12 hex digits
+/// looks tempting, but a service node's instance id starts with the service
+/// GUID - `{0000110C-0000-1000-8000-00805F9B34FB}` ends in exactly 12 of them,
+/// so the "MAC" came out as the tail of the GUID.
 fn mac_of(instance_id: &str) -> Option<String> {
     let upper = instance_id.to_ascii_uppercase();
+    let clean = |candidate: &[u8]| -> Option<String> {
+        if candidate.len() < 12 || !candidate[..12].iter().all(|b| is_hex(*b)) {
+            return None;
+        }
+        let after = candidate.get(12).copied().unwrap_or(b'\\');
+        if is_hex(after) {
+            return None;
+        }
+        let mac = String::from_utf8_lossy(&candidate[..12]).into_owned();
+        // an all-zero MAC is a placeholder, not a device
+        if mac.trim_matches('0').is_empty() {
+            return None;
+        }
+        Some(mac)
+    };
+
     if let Some(pos) = upper.find("DEV_") {
-        let rest = &upper.as_bytes()[pos + 4..];
+        if let Some(mac) = clean(&upper.as_bytes()[pos + 4..]) {
+            return Some(mac);
+        }
+    }
+    // Service nodes: `...\8&26b1bf5a&0&4142D08DA637_C00000000`
+    if let Some(pos) = upper.rfind("&0&") {
+        let rest = &upper.as_bytes()[pos + 3..];
         if rest.len() >= 12 && rest[..12].iter().all(|b| is_hex(*b)) {
-            let after = rest.get(12).copied().unwrap_or(b'\\');
+            let after = rest.get(12).copied().unwrap_or(b'_');
             if !is_hex(after) {
-                return Some(String::from_utf8_lossy(&rest[..12]).into_owned());
+                let mac = String::from_utf8_lossy(&rest[..12]).into_owned();
+                if !mac.trim_matches('0').is_empty() {
+                    return Some(mac);
+                }
             }
         }
     }
-    let bytes = upper.as_bytes();
-    let mut found: Option<String> = None;
-    let mut run = 0usize;
-    for i in 0..bytes.len() {
-        if is_hex(bytes[i]) {
-            run += 1;
-        } else {
-            if run >= 12 {
-                found = Some(String::from_utf8_lossy(&bytes[i - 12..i]).into_owned());
-            }
-            run = 0;
-        }
-    }
-    if run >= 12 {
-        found = Some(String::from_utf8_lossy(&bytes[bytes.len() - 12..]).into_owned());
-    }
-    found
+    None
 }
 
 #[derive(Default)]
@@ -187,12 +201,16 @@ pub struct Bluetooth {
     /// A link that read False for a moment while a headset was playing must not
     /// hide the row; once shown, a known device stays shown.
     shown: HashMap<String, bool>,
+    /// What the last poll saw, for `--probe --verbose`.
+    diag: Vec<String>,
 }
 
 impl Bluetooth {
     pub fn poll(&mut self) -> Vec<Device> {
         let mut all = nodes(w!("BTHENUM"));
         all.extend(nodes(w!("BTHLE")));
+        let node_count = all.len();
+        let with_battery = all.iter().filter(|n| n.battery.is_some()).count();
 
         struct Group {
             name: String,
@@ -231,10 +249,20 @@ impl Bluetooth {
         }
 
         let mut out = Vec::new();
+        self.diag = vec![format!(
+            "枚举 {node_count} 个蓝牙节点，{with_battery} 个带电量属性，{} 个 MAC",
+            groups.len()
+        )];
         for (mac, g) in groups {
             let level = match g.level.or_else(|| self.levels.get(&mac).copied()) {
                 Some(l) => l,
-                None => continue,
+                None => {
+                    self.diag.push(format!(
+                        "  {mac}：没有电量属性（耳机可能已关机），已连接={}",
+                        g.connected
+                    ));
+                    continue;
+                }
             };
             self.levels.insert(mac.clone(), level);
 
@@ -261,6 +289,7 @@ impl Bluetooth {
                 kind: if g.audio { Kind::Headset } else { Kind::Other },
                 source: Source::Bluetooth,
                 stale: false,
+                approx: String::new(),
             });
         }
         out.sort_by(|a, b| a.key.cmp(&b.key));
@@ -268,7 +297,16 @@ impl Bluetooth {
     }
 }
 
-/// True on Windows: kept for symmetry with the other providers.
-pub fn available() -> bool {
-    true
+impl crate::provider::Provider for Bluetooth {
+    fn name(&self) -> &'static str {
+        "bluetooth"
+    }
+
+    fn diagnostics(&self) -> Vec<String> {
+        self.diag.clone()
+    }
+
+    fn poll(&mut self) -> Vec<Device> {
+        Bluetooth::poll(self)
+    }
 }

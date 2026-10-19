@@ -36,7 +36,7 @@ impl Source {
 
 #[derive(Clone, Debug)]
 pub struct Device {
-    /// Stable across polls: "bt:<mac>" or "hid:<vid><pid>".
+    /// Stable across polls: "bt:<mac>", "logitech:<unit>", "hid:<vid><pid>".
     pub key: String,
     pub name: String,
     pub level: u8,
@@ -47,12 +47,15 @@ pub struct Device {
     /// The receiver is still in the tree but the device did not answer this
     /// poll: the last reading is kept and shown greyed.
     pub stale: bool,
+    /// Set when the device only reports a coarse level, e.g. "约 50%（良好）".
+    /// Shown instead of "NN%"; `level` still drives the bar.
+    pub approx: String,
 }
 
 impl Device {
     pub fn signature(&self) -> String {
         format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}",
             self.key,
             self.name,
             self.level,
@@ -60,7 +63,8 @@ impl Device {
             self.online,
             self.kind.as_str(),
             self.source.as_str(),
-            self.stale
+            self.stale,
+            self.approx
         )
     }
 }
