@@ -17,6 +17,8 @@ mod logitech;
 mod provider;
 mod pulsar;
 mod razer;
+mod steelseries;
+mod store;
 mod trayicon;
 
 use std::cell::RefCell;
@@ -45,7 +47,7 @@ use provider::Provider;
 slint::include_modules!();
 
 const POLL: Duration = Duration::from_millis(2000);
-const VERSION: &str = "0.4.0";
+const VERSION: &str = "0.5.0";
 
 /// Every vendor protocol the app knows, in poll order. Adding one is a line
 /// here plus a module - nothing else in the app has to change.
@@ -56,6 +58,7 @@ fn all_providers() -> Vec<Box<dyn Provider>> {
         Box::new(pulsar::Pulsar::default()),
         Box::new(razer::Razer::default()),
         Box::new(jbl::Jbl::default()),
+        Box::new(steelseries::SteelSeries::default()),
     ]
 }
 
@@ -162,6 +165,7 @@ fn demo() {
 
 fn row_for(name: &str, kind: &str, detail: &str, level: i32, charging: bool, stale: bool) -> DeviceRow {
     DeviceRow {
+        key: "".into(),
         name: name.into(),
         kind: kind.into(),
         detail: detail.into(),
@@ -260,6 +264,8 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
     let devices_now: Arc<Mutex<Vec<Device>>> = Arc::new(Mutex::new(Vec::new()));
     let wake = Arc::new(AtomicBool::new(false));
     let hidden = Rc::new(RefCell::new(false));
+    // renames + battery history, shared with the rename callback
+    let store: Arc<Mutex<store::Store>> = Arc::new(Mutex::new(store::Store::load()));
 
 
     // ---- poller
@@ -268,6 +274,7 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
         let wake = wake.clone();
         let weak = flyout.as_weak();
         let tray_weak = tray.as_weak();
+        let store = store.clone();
         std::thread::spawn(move || {
             let mut providers = all_providers();
             let mut last: Vec<Device> = Vec::new();
@@ -286,11 +293,23 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
                         .then(a.name.cmp(&b.name))
                 });
 
+                // history records level changes only; a flush writes nothing
+                // when nothing moved
+                for d in &list {
+                    store.lock().unwrap().record_level(&d.key, d.level);
+                }
+                store.lock().unwrap().flush_history();
+
                 let changed = !devices::same(&list, &last);
                 if changed {
                     last = list.clone();
                     *devices_now.lock().unwrap() = list.clone();
-                    let rows: Vec<DeviceRow> = list.iter().map(row_of).collect();
+                    let rows: Vec<DeviceRow> = {
+                        let store = store.lock().unwrap();
+                        list.iter()
+                            .map(|d| row_of(d, &store))
+                            .collect()
+                    };
                     let count = rows.len();
                     let stamp = clock();
                     // A row count change means a height change, and a taller
@@ -454,6 +473,32 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
         });
     }
     {
+        // Persist the rename and update the visible row right away; the next
+        // poll rebuilds it from the store anyway.
+        let store = store.clone();
+        let devices_now = devices_now.clone();
+        let weak = flyout.as_weak();
+        flyout.on_rename(move |index, name| {
+            let key = devices_now
+                .lock()
+                .unwrap()
+                .get(index as usize)
+                .map(|d| d.key.clone());
+            let Some(key) = key else { return };
+            store.lock().unwrap().set_rename(&key, &name);
+            if let Some(ui) = weak.upgrade() {
+                let model = ui.get_devices();
+                if let Some(vm) = model.as_any().downcast_ref::<VecModel<DeviceRow>>() {
+                    if let Some(mut row) = vm.row_data(index as usize) {
+                        let shown = store.lock().unwrap().name_for(&key, &name).to_string();
+                        row.name = shown.into();
+                        vm.set_row_data(index as usize, row);
+                    }
+                }
+            }
+        });
+    }
+    {
         let weak = about.as_weak();
         about.on_close_requested(move || {
             if let Some(ui) = weak.upgrade() {
@@ -525,7 +570,7 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
     slint::run_event_loop()
 }
 
-fn row_of(d: &Device) -> DeviceRow {
+fn row_of(d: &Device, store: &store::Store) -> DeviceRow {
     let bus = match d.source {
         Source::Bluetooth => "蓝牙",
         Source::Hid => "2.4G",
@@ -540,7 +585,8 @@ fn row_of(d: &Device) -> DeviceRow {
         bus.to_string()
     };
     DeviceRow {
-        name: d.name.clone().into(),
+        key: d.key.clone().into(),
+        name: store.name_for(&d.key, &d.name).to_owned().into(),
         kind: d.kind.as_str().into(),
         detail: detail.into(),
         level: d.level as i32,

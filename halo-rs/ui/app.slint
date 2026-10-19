@@ -8,9 +8,12 @@
 // nested layouts kept handing their leftover space to the first child, which
 // pushed every row ~40px down and squeezed the last device out of the window.
 
-import { AboutSlint, Button } from "std-widgets.slint";
+import { AboutSlint, Button, LineEdit } from "std-widgets.slint";
 
 export struct DeviceRow {
+    /// Stable device key ("bt:<mac>", "steelseries:22A1"); what a rename and
+    /// the history file hang off.
+    key: string,
     name: string,
     kind: string,
     detail: string,
@@ -73,6 +76,13 @@ component GhostButton inherits Rectangle {
 component DeviceCard inherits Rectangle {
     in property <DeviceRow> device;
     in property <bool> divider: false;
+    callback rename(string);
+
+    // Rename is inline: the row swaps to an input box while editing. A model
+    // refresh rebuilds the card and drops the state - acceptable, the edit
+    // then simply ends.
+    property <bool> editing: false;
+    property <string> draft;
 
     height: 64px;
     border-radius: 4px;
@@ -85,7 +95,7 @@ component DeviceCard inherits Rectangle {
         width: parent.width - 30px;
         height: 1px;
         background: #EDEDED;
-        visible: root.divider;
+        visible: root.divider && !editing;
     }
 
     hover := TouchArea {
@@ -95,7 +105,9 @@ component DeviceCard inherits Rectangle {
         height: parent.height;
     }
 
+    // ---- row content (hidden while renaming) --------------------------------
     Image {
+        visible: !editing;
         x: 10px;
         y: 22px;
         width: 20px;
@@ -108,9 +120,10 @@ component DeviceCard inherits Rectangle {
     }
 
     Text {
+        visible: !editing;
         x: 38px;
         y: 10px;
-        width: parent.width - 38px - 108px;
+        width: parent.width - 38px - 160px;
         height: 18px;
         text: device.name;
         color: device.stale ? #6E6E6E : #1A1A1A;
@@ -121,6 +134,7 @@ component DeviceCard inherits Rectangle {
     }
 
     Text {
+        visible: !editing;
         x: parent.width - 104px;
         y: 10px;
         width: 92px;
@@ -134,6 +148,7 @@ component DeviceCard inherits Rectangle {
     }
 
     Text {
+        visible: !editing;
         x: 38px;
         y: 30px;
         width: parent.width - 38px - 16px;
@@ -146,12 +161,62 @@ component DeviceCard inherits Rectangle {
     }
 
     BatteryBar {
+        visible: !editing;
         x: 38px;
         y: 48px;
         width: parent.width - 38px - 16px;
         level: device.level;
         charging: device.charging;
         muted: device.stale;
+    }
+
+    GhostButton {
+        x: parent.width - 156px;
+        y: 8px;
+        width: 48px;
+        height: 22px;
+        text: "改名";
+        visible: hover.has-hover && !editing;
+        clicked => {
+            draft = device.name;
+            editing = true;
+        }
+    }
+
+    // ---- rename row ----------------------------------------------------------
+    LineEdit {
+        visible: editing;
+        x: 8px;
+        y: 16px;
+        width: parent.width - 8px - 128px;
+        height: 30px;
+        font-size: 12px;
+        placeholder-text: "设备名称";
+        text <=> draft;
+    }
+
+    GhostButton {
+        visible: editing;
+        x: parent.width - 116px;
+        y: 19px;
+        width: 52px;
+        height: 24px;
+        primary: true;
+        text: "确定";
+        clicked => {
+            editing = false;
+            root.rename(draft);
+        }
+    }
+
+    GhostButton {
+        visible: editing;
+        x: parent.width - 58px;
+        y: 19px;
+        width: 50px;
+        height: 24px;
+        text: "取消";
+        clicked => { editing = false; }
     }
 }
 
@@ -163,6 +228,8 @@ export component Flyout inherits Window {
     callback refresh();
     callback open-about();
     callback close-requested();
+    /// The user confirmed a rename for row `index`.
+    callback rename(int, string);
 
     title: "HaloBattery";
     no-frame: true;
@@ -253,6 +320,7 @@ export component Flyout inherits Window {
             width: parent.width - 16px;
             device: device;
             divider: i > 0;
+            rename(new-name) => { root.rename(i, new-name); }
         }
 
         // ---- footer -------------------------------------------------------
@@ -314,6 +382,12 @@ export component About inherits Window {
             text: "读取蓝牙与受支持无线鼠标的电量，常驻托盘，不联网、不上传任何数据。";
             font-size: 12px;
             color: #6E6E6E;
+            wrap: word-wrap;
+        }
+        Text {
+            text: "重命名与电量历史保存在本机 %APPDATA%\\HaloBattery\\store.txt。";
+            font-size: 11px;
+            color: #9A9A9A;
             wrap: word-wrap;
         }
 

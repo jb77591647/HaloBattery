@@ -14,8 +14,15 @@ Python 版仍在仓库根目录，未改动，可继续使用。
 - 蓝牙设备直接读 SetupAPI 的 `DEVPKEY_Bluetooth_Battery`（约 5 ms 一次）
 - **Logitech HID++ 2.0**：接收器 1–6 号槽位、有线 0xFF、0x1004/0x1000/0x1001/0x1F20 四个电量特征，
   没有特征表的 HID++ 1.0 设备回落到 0x0D / 0x07 寄存器（只读）
+- **Razer**：90 字节 feature report（0x07:0x80 / 0x07:0x84），约 90 个鼠标 / 键盘 / HyperSpeed 接收器 PID
+- **SteelSeries**：Nova 7 / Nova 5 / GameBuds 耳机（b0 交换）、Rival 3 / Aerox 3 系鼠标（aa / d2 交换）、
+  老 Arctis 与 Nova Pro 基站各自的经典交换（九档电量显示「约 NN%」）
+- **JBL**：Quantum 910 被动监听——耳机主动推包，读线程常驻，poll 永不等待
 - Pulsar / ATK / VXE / Hitscan 无线鼠标走 HID 协议（帧格式 0x08 + 0x04）
-- 每 2 秒轮询一次；对从不应答的 HID 通道自动退避，稳态一轮约 5 ms
+- 每行设备悬停出「改名」，改名持久化到 `%APPDATA%\HaloBattery\store.txt`
+- 电量历史同文件落盘：只记变化，每设备保留最近 120 点（后续做曲线展示）
+- 托盘菜单可开关「开机自启」（HKCU Run，无需提权）
+- 每 2 秒轮询一次；对从不应答的 HID 通道自动退避，稳态一轮约 8 ms
 
 ## 运行
 
@@ -45,7 +52,9 @@ src/devices.rs    设备模型（kind / source / stale / approx）与「两次�
 src/bt.rs         蓝牙：SetupAPI 枚举 BTHENUM + BTHLE，按 MAC 合并，音频服务判耳机
 src/logitech.rs   Logitech HID++ 2.0 + 1.0 寄存器回落，接收器多槽位
 src/razer.rs      Razer 90 字节 feature report：忙等/外占重试、接口探测缓存
+src/steelseries.rs SteelSeries：Nova/GameBuds b0 交换、Rival/Aerox 鼠标、老 Arctis 经典交换
 src/jbl.rs        JBL Quantum 910：常驻读线程收耳机主动上报（无请求帧）
+src/store.rs      重命名 + 电量历史持久化（%APPDATA%\HaloBattery\store.txt，纯文本）
 src/trayicon.rs   托盘图标软件绘制：电量条随最紧要设备变化
 src/autostart.rs  开机自启：HKCU Run 键，per-user 无需提权
 src/hid.rs        HID 枚举与重叠 IO 读写（带真实超时，路径里直接解析 vid/pid）
@@ -76,25 +85,28 @@ tools/shot.py     PrintWindow 抓窗口成 PNG（脚本本身要先声明 DPI �
 刚显示时返回 1.0。任一取值偏小，夹取就会放行一个越界的 y，窗口下半截落到屏幕外
 ——DWM 不绘制屏幕外部分，看起来就是「界面被截断」。
 
-## 与 Python 版的差异（v0.4 范围）
+## 与 Python 版的差异（v0.5 范围）
 
 已移植：蓝牙、**Logitech HID++ 2.0 + 1.0**、**Razer feature report 协议**
 （鼠标 / 键盘 / HyperSpeed 接收器；BlackShark V2 Pro 2020 走专属线缆协议、
 Barracuda Pro 接收器走 PA 协议，这两个子协议未移植，对应 PID 跳过）、
-**JBL Quantum 910 Wireless**（接收器主动推包，读线程常驻）、
+**SteelSeries**（Nova 7 / Nova 5 / GameBuds 耳机、Rival 3 / Aerox 3 系鼠标、
+老 Arctis 与 Nova Pro 基站的经典交换；Rival 3 无线应答布局上游尚无硬件确认，
+两种候选布局都接受）、**JBL Quantum 910 Wireless**（接收器主动推包，读线程常驻）、
 Pulsar 系鼠标、多设备同框、休眠灰显、粗档位显示、失焦隐藏、单实例、
 **托盘图标随电量变化**（软件绘制电量条，取在线设备里的最低非充电电量，
-全在充电时取最低充电电量，无设备时灰色）、**开机自启**（托盘菜单开关，HKCU Run）。
+全在充电时取最低充电电量，无设备时灰色）、**开机自启**（托盘菜单开关，HKCU Run）、
+**重命名设备**（行内编辑，持久化）、**电量历史落盘**（只记变化，每设备 120 点）。
 
 Razer 移植保留了 Python 版踩坑换来的两个细节：RGB 软件（Synapse/Chroma）
 与电量读取共用集合时，「成功状态 + 类别不匹配」的外占包要继续读并重发；
 键盘只在特定接口上应答，工作 (接口, 事务 id) 对缓存、拒绝 feature report
 的接口冷处理 5 分钟。
 
-**尚未移植**：其余 26 个厂商协议（SteelSeries、Corsair、HyperX、Asus、
-Xbox / PlayStation / Switch 手柄等，见 `providers/__init__.py` 的清单）。
+**尚未移植**：其余 25 个厂商协议（Corsair、HyperX、Asus、Xbox / PlayStation /
+Switch 手柄等，见 `providers/__init__.py` 的清单）。
 
-其它暂缺：设置界面、电量历史、重命名设备。
+其它暂缺：设置界面、电量历史曲线展示（数据已在落盘）。
 
 ## 许可证
 
