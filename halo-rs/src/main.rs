@@ -10,6 +10,7 @@
 
 mod am_infinity;
 mod asus;
+mod audeze;
 mod autostart;
 mod bt;
 mod corsair;
@@ -25,6 +26,7 @@ mod lamzu;
 mod logitech;
 mod mchose;
 mod nintendo;
+mod nzxt;
 mod playstation;
 mod provider;
 mod pulsar;
@@ -61,7 +63,7 @@ use provider::Provider;
 slint::include_modules!();
 
 const POLL: Duration = Duration::from_millis(2000);
-const VERSION: &str = "0.11.0";
+const VERSION: &str = "0.12.0";
 
 /// Every vendor protocol the app knows, in poll order. Adding one is a line
 /// here plus a module - nothing else in the app has to change.
@@ -84,6 +86,8 @@ fn all_providers() -> Vec<Box<dyn Provider>> {
         Box::new(lamzu::Lamzu::default()),
         Box::new(mchose::Mchose::default()),
         Box::new(am_infinity::AmInfinity::default()),
+        Box::new(nzxt::Nzxt::default()),
+        Box::new(audeze::Audeze::default()),
         Box::new(jbl::Jbl::default()),
         Box::new(steelseries::SteelSeries::default()),
     ]
