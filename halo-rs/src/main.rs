@@ -65,9 +65,17 @@ use provider::Provider;
 
 slint::include_modules!();
 
+/// Poison-tolerant lock. Every panic in a callback poisons the mutex it held;
+/// with `.lock().unwrap()` the *next* locker panics too and the event loop
+/// dies while the tray icon keeps looking alive - clicks go nowhere. Unwrapping
+/// the poison keeps the surviving threads running instead.
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 /// Poll cadence floor; the configured interval comes from settings.
 const POLL_MIN: Duration = Duration::from_millis(2000);
-const VERSION: &str = "0.13.1";
+const VERSION: &str = "0.13.2";
 
 /// Every vendor protocol the app knows, in poll order. Adding one is a line
 /// here plus a module - nothing else in the app has to change.
@@ -351,7 +359,7 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
             let mut alerted: HashMap<String, bool> = HashMap::new();
             loop {
                 let (interval, low_alert, low_at) = {
-                    let s = cfg.lock().unwrap().settings;
+                    let s = lock(&cfg).settings;
                     (s.interval_secs, s.low_alert, s.low_at)
                 };
                 let mut list: Vec<Device> = Vec::new();
@@ -369,9 +377,9 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
                 // history records level changes only; a flush writes nothing
                 // when nothing moved
                 for d in &list {
-                    store.lock().unwrap().record_level(&d.key, d.level);
+                    lock(&store).record_level(&d.key, d.level);
                 }
-                store.lock().unwrap().flush_history();
+                lock(&store).flush_history();
 
                 // low-battery toasts: only real-time readings, only while in
                 // use; hysteresis keeps a hovering device from spamming.
@@ -380,7 +388,7 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
                         let hot = d.online && !d.charging && !d.stale && d.level > 0 && d.level <= low_at;
                         let clear = d.charging || d.level > low_at + 5;
                         if hot && !alerted.get(&d.key).copied().unwrap_or(false) {
-                            let name = store.lock().unwrap().name_for(&d.key, &d.name).to_owned();
+                            let name = lock(&store).name_for(&d.key, &d.name).to_owned();
                             let level = d.level;
                             let _ = std::thread::Builder::new().spawn(move || {
                                 toast::low_battery(&name, level);
@@ -397,11 +405,11 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
                 let changed = !devices::same(&list, &last);
                 if changed {
                     last = list.clone();
-                    *devices_now.lock().unwrap() = list.clone();
+                    *lock(&devices_now) = list.clone();
                     // Plain data only: ModelRc is not Send, so the ViewModel
                     // rows are assembled inside the event-loop closure.
                     let (rows_src, tip): (Vec<(Device, String, String)>, String) = {
-                        let store = store.lock().unwrap();
+                        let store = lock(&store);
                         let rows = list
                             .iter()
                             .map(|d| {
@@ -536,7 +544,7 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
         let weak = settings_ui.as_weak();
         tray.on_open_settings(move || {
             if let Some(ui) = weak.upgrade() {
-                let s = cfg.lock().unwrap().settings;
+                let s = lock(&cfg).settings;
                 ui.set_interval(s.interval_secs as i32);
                 ui.set_low_alert(s.low_alert);
                 ui.set_low_at(s.low_at as i32);
@@ -555,7 +563,7 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
         let wake = wake.clone();
         settings_ui.on_set_interval(move |secs| {
             let secs = secs.clamp(2, 3600) as u64;
-            let mut c = cfg.lock().unwrap();
+            let mut c = lock(&cfg);
             let mut s = c.settings;
             s.interval_secs = secs;
             c.set(s);
@@ -572,7 +580,7 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
         let cfg = cfg.clone();
         let weak = settings_ui.as_weak();
         settings_ui.on_set_low_alert(move |on| {
-            let mut c = cfg.lock().unwrap();
+            let mut c = lock(&cfg);
             let mut s = c.settings;
             s.low_alert = on;
             c.set(s);
@@ -587,7 +595,7 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
         let weak = settings_ui.as_weak();
         settings_ui.on_set_low_at(move |at| {
             let at = at.clamp(5, 90) as u8;
-            let mut c = cfg.lock().unwrap();
+            let mut c = lock(&cfg);
             let mut s = c.settings;
             s.low_at = at;
             c.set(s);
@@ -668,18 +676,16 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
         let devices_now = devices_now.clone();
         let weak = flyout.as_weak();
         flyout.on_rename(move |index, name| {
-            let key = devices_now
-                .lock()
-                .unwrap()
+            let key = lock(&devices_now)
                 .get(index as usize)
                 .map(|d| d.key.clone());
             let Some(key) = key else { return };
-            store.lock().unwrap().set_rename(&key, &name);
+            lock(&store).set_rename(&key, &name);
             if let Some(ui) = weak.upgrade() {
                 let model = ui.get_devices();
                 if let Some(vm) = model.as_any().downcast_ref::<VecModel<DeviceRow>>() {
                     if let Some(mut row) = vm.row_data(index as usize) {
-                        let shown = store.lock().unwrap().name_for(&key, &name).to_string();
+                        let shown = lock(&store).name_for(&key, &name).to_string();
                         row.name = shown.into();
                         vm.set_row_data(index as usize, row);
                     }

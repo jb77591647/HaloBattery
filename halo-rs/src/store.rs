@@ -86,6 +86,7 @@ pub struct Store {
     pub history: HashMap<String, Vec<HistoryPoint>>,
     path: Option<PathBuf>,
     dirty_history: bool,
+    dirty_renames: bool,
 }
 
 fn file_path() -> Option<PathBuf> {
@@ -97,10 +98,8 @@ fn file_path() -> Option<PathBuf> {
 
 impl Store {
     pub fn load() -> Store {
-        let mut store = Store {
-            path: file_path(),
-            ..Default::default()
-        };
+        let mut store = Store::default();
+        store.path = file_path();
         let Some(path) = store.path.clone() else {
             return store;
         };
@@ -178,7 +177,10 @@ impl Store {
         } else {
             self.renames.insert(key.to_string(), name.trim().to_string());
         }
-        self.save();
+        // No disk I/O here: this runs on the UI thread, and a file held by
+        // antivirus or a sync client would freeze the whole event loop. The
+        // poller flushes within one interval; Drop is the last-resort writer.
+        self.dirty_renames = true;
     }
 
     /// Records the level when it moved; returns true when a line was written.
@@ -205,14 +207,16 @@ impl Store {
         remaining_secs_impl(self.history.get(key)?)
     }
 
+    /// Flushes pending renames and history to disk; called from the poller
+    /// thread, never from the UI thread.
     pub fn flush_history(&mut self) {
-        if !self.dirty_history {
+        if !self.dirty_history && !self.dirty_renames {
             return;
         }
         self.dirty_history = false;
+        self.dirty_renames = false;
         self.save();
     }
-
     fn save(&self) {
         let Some(path) = &self.path else { return };
         let mut out = String::new();
@@ -226,6 +230,14 @@ impl Store {
         }
         if let Ok(mut f) = std::fs::File::create(path) {
             let _ = f.write_all(out.as_bytes());
+        }
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        if self.dirty_history || self.dirty_renames {
+            self.save();
         }
     }
 }
