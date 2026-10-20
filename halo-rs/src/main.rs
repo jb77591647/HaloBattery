@@ -49,7 +49,11 @@ use std::time::{Duration, Instant};
 use slint::{Model, ModelRc, Timer, TimerMode, VecModel};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND};
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE};
+use windows::Win32::Graphics::Dwm::{
+    DwmEnableBlurBehindWindow, DwmSetWindowAttribute, DWM_BB_ENABLE, DWM_BLURBEHIND,
+    DWMWA_WINDOW_CORNER_PREFERENCE,
+};
+use windows::Win32::Graphics::Gdi::HRGN;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
@@ -527,6 +531,7 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
             if let Some(ui) = weak.upgrade() {
                 ui.show().ok();
                 if let Some(h) = window_handle(&ui, w!("关于 HaloBattery")) {
+                    set_opaque(h);
                     unsafe {
                         let _ = SetForegroundWindow(h);
                     }
@@ -550,6 +555,7 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
                 ui.set_low_at(s.low_at as i32);
                 ui.show().ok();
                 if let Some(h) = window_handle(&ui, w!("HaloBattery 设置")) {
+                    set_opaque(h);
                     unsafe {
                         let _ = SetForegroundWindow(h);
                     }
@@ -863,10 +869,29 @@ fn decorate_later(weak: slint::Weak<Flyout>) {
     std::mem::forget(timer);
 }
 
+/// Slint's winit backend creates every window with per-pixel alpha
+/// (DwmEnableBlurBehindWindow with an empty region). Combined with the software
+/// renderer's damage-based partial repaints, areas left unpainted after a
+/// resize can keep alpha 0 - the flyout then shows the desktop through its own
+/// background. Nothing here needs per-pixel alpha (corners are clipped by the
+/// DWM round preference), so switch the blur-behind transparency back off.
+fn set_opaque(hwnd: HWND) {
+    unsafe {
+        let bb = DWM_BLURBEHIND {
+            dwFlags: DWM_BB_ENABLE,
+            fEnable: false.into(),
+            hRgnBlur: HRGN::default(),
+            fTransitionOnMaximized: false.into(),
+        };
+        let _ = DwmEnableBlurBehindWindow(hwnd, &bb);
+    }
+}
+
 /// The flyout is a frameless, always-on-top window that must stay out of
 /// Alt-Tab and the taskbar, with the rounded corners the rest of Windows 11 has.
 fn decorate(hwnd: Option<HWND>) {
     let Some(hwnd) = hwnd else { return };
+    set_opaque(hwnd);
     unsafe {
         let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (style | WS_EX_TOOLWINDOW.0) as isize);
