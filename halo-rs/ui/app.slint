@@ -143,6 +143,21 @@ component DeviceCard inherits Rectangle {
         overflow: elide;
     }
 
+    // Double-click the name label to rename; the touch layer only covers the
+    // label so clicks elsewhere keep their row-hover behaviour.
+    TouchArea {
+        visible: !editing;
+        x: 38px;
+        y: 10px;
+        width: parent.width - 38px - 130px;
+        height: 20px;
+        mouse-cursor: text;
+        double-clicked => {
+            draft = device.name;
+            editing = true;
+        }
+    }
+
     Text {
         visible: !editing;
         x: parent.width - 124px;
@@ -171,21 +186,6 @@ component DeviceCard inherits Rectangle {
         font-size: 12px;
         vertical-alignment: center;
         overflow: elide;
-    }
-
-    // Always-visible rename affordance, parked on the status line's right so
-    // it never fights the percentage for the top-right corner.
-    GhostButton {
-        visible: !editing;
-        x: parent.width - 64px;
-        y: 29px;
-        width: 52px;
-        height: 18px;
-        text: "改名";
-        clicked => {
-            draft = device.name;
-            editing = true;
-        }
     }
 
     // A note instead of a reading (approx set, level 0): the text belongs in
