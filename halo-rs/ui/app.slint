@@ -146,9 +146,9 @@ component DeviceCard inherits Rectangle {
     Text {
         visible: !editing;
         x: parent.width - 124px;
-        y: 6px;
+        y: 3px;
         width: 112px;
-        height: 30px;
+        height: 27px;
         text: has-note ? "—" : (device.approx != "" ? device.approx : "\{device.level}%");
         color: has-note ? #7A7A7A
             : (device.stale ? #7A7A7A
@@ -164,13 +164,28 @@ component DeviceCard inherits Rectangle {
         visible: !editing;
         x: 38px;
         y: 30px;
-        width: parent.width - 38px - 16px;
-        height: 14px;
+        width: parent.width - 38px - 72px;
+        height: 16px;
         text: has-note ? device.approx : device.detail;
         color: #7A7A7A;
         font-size: 12px;
         vertical-alignment: center;
         overflow: elide;
+    }
+
+    // Always-visible rename affordance, parked on the status line's right so
+    // it never fights the percentage for the top-right corner.
+    GhostButton {
+        visible: !editing;
+        x: parent.width - 64px;
+        y: 29px;
+        width: 52px;
+        height: 18px;
+        text: "改名";
+        clicked => {
+            draft = device.name;
+            editing = true;
+        }
     }
 
     // A note instead of a reading (approx set, level 0): the text belongs in
@@ -185,19 +200,6 @@ component DeviceCard inherits Rectangle {
         level: device.level;
         charging: device.charging;
         muted: device.stale;
-    }
-
-    GhostButton {
-        x: parent.width - 156px;
-        y: 8px;
-        width: 48px;
-        height: 22px;
-        text: "改名";
-        visible: hover.has-hover && !editing;
-        clicked => {
-            draft = device.name;
-            editing = true;
-        }
     }
 
     // ---- rename row ----------------------------------------------------------
@@ -508,9 +510,11 @@ export component Tray inherits SystemTrayIcon {
     // static icon so a window with no devices still shows something.
     in-out property <image> tray-icon: @image-url("../assets/tray.png");
     in property <string> autostart-title: "开机自启：关";
+    // One device per line, replaced from the poller with the device list.
+    in property <string> tip: "HaloBattery";
 
     icon: root.tray-icon;
-    tooltip: "HaloBattery";
+    tooltip: root.tip;
     title: "HaloBattery";
 
     clicked => { root.toggle(); }

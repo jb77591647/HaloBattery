@@ -196,7 +196,7 @@ fn demo() {
     let ui = Flyout::new().expect("window");
     let rows = vec![
         row_for("HM-22", "headset", "蓝牙 · 已连接 · 剩约 2 小时 08 分", 70, false, false),
-        row_for("8K 无线鼠标（Corsair）", "mouse", "2.4G · 已连接 · 剩约 3 小时 20 分", 45, false, false),
+        row_for("8K 无线鼠标（Corsair）", "mouse", "2.4G · 已连接 · 剩余时间统计中", 45, false, false),
         approx_row("Logitech G535", "headset", "2.4G · 已连接", 50, "约 50%（良好）"),
         approx_row(
             "8BitDo Pro 2",
@@ -400,9 +400,10 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
                     *devices_now.lock().unwrap() = list.clone();
                     // Plain data only: ModelRc is not Send, so the ViewModel
                     // rows are assembled inside the event-loop closure.
-                    let rows_src: Vec<(Device, String, String)> = {
+                    let (rows_src, tip): (Vec<(Device, String, String)>, String) = {
                         let store = store.lock().unwrap();
-                        list.iter()
+                        let rows = list
+                            .iter()
                             .map(|d| {
                                 (
                                     d.clone(),
@@ -410,7 +411,8 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
                                     store::remain_text(store.remaining_secs(&d.key)),
                                 )
                             })
-                            .collect()
+                            .collect();
+                        (rows, tray_tip(&list, &store))
                     };
                     let count = rows_src.len();
                     let stamp = clock();
@@ -446,6 +448,7 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
                     }
 
                     let weak = weak.clone();
+                    let tray_weak = tray_weak.clone();
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(ui) = weak.upgrade() {
                             let rows: Vec<DeviceRow> = rows_src
@@ -460,6 +463,9 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
                             if grew && ui.window().is_visible() {
                                 place(&ui, count);
                             }
+                        }
+                        if let Some(tray) = tray_weak.upgrade() {
+                            tray.set_tip(tip.into());
                         }
                     });
                 }
@@ -768,10 +774,15 @@ fn row_vm(d: &Device, name: &str, remain: &str) -> DeviceRow {
         bus.to_string()
     };
     // Drain estimate only while in actual use; a stale or charging row has
-    // no trustworthy slope.
-    if !d.stale && !d.charging && d.online && !remain.is_empty() {
-        detail.push_str(" · ");
-        detail.push_str(remain);
+    // no trustworthy slope. Before the first real drop lands in history the
+    // slot says so explicitly instead of vanishing silently.
+    if !d.stale && !d.charging && d.online {
+        if !remain.is_empty() {
+            detail.push_str(" · ");
+            detail.push_str(remain);
+        } else {
+            detail.push_str(" · 剩余时间统计中");
+        }
     }
     DeviceRow {
         key: d.key.clone().into(),
@@ -789,6 +800,35 @@ fn row_vm(d: &Device, name: &str, remain: &str) -> DeviceRow {
 fn clock() -> String {
     let t = unsafe { GetLocalTime() };
     format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond)
+}
+
+/// Tray hover tooltip, one line per device: "名称 电量%" / "充电中" / "未应答".
+/// NOTIFYICONDATA's szTip holds 128 wchars, so lines are added while the
+/// budget lasts and truncated with an ellipsis line.
+fn tray_tip(list: &[Device], store: &store::Store) -> String {
+    let mut out = String::from("HaloBattery");
+    let mut budget: isize = 118 - out.chars().count() as isize;
+    for d in list {
+        let name = store.name_for(&d.key, &d.name);
+        let state = if d.stale {
+            "未应答".to_string()
+        } else if d.charging {
+            "充电中".to_string()
+        } else if d.approx.is_empty() {
+            format!("{}%", d.level)
+        } else {
+            d.approx.clone()
+        };
+        let line = format!("\r\n{name} {state}");
+        let cost = line.chars().count() as isize;
+        if cost > budget {
+            out.push_str("\r\n…");
+            break;
+        }
+        budget -= cost;
+        out.push_str(&line);
+    }
+    out
 }
 
 /// The native window only exists a moment after ; retry briefly instead
@@ -881,4 +921,58 @@ fn place(ui: &impl slint::ComponentHandle, rows: usize) {
     let x = ((sw - w) / 2).clamp(8, (sw - w - 8).max(8));
     let y = ((sh - h) / 2).clamp(8, (sh - h - 8).max(8));
     window.set_position(slint::PhysicalPosition::new(x, y));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dev(key: &str, name: &str, level: u8) -> Device {
+        Device {
+            key: key.into(),
+            name: name.into(),
+            level,
+            charging: false,
+            online: true,
+            kind: devices::Kind::Mouse,
+            source: Source::Hid,
+            stale: false,
+            approx: String::new(),
+        }
+    }
+
+    #[test]
+    fn tray_tip_lines_and_budget() {
+        let store = store::Store::default();
+        let list = vec![dev("a", "ATK 无线鼠标", 60), dev("b", "HM-22", 100)];
+        let tip = tray_tip(&list, &store);
+        assert_eq!(tip, "HaloBattery\r\nATK 无线鼠标 60%\r\nHM-22 100%");
+
+        // a very long device list must stay inside the 128-wchar szTip budget
+        let list: Vec<Device> = (0..40)
+            .map(|i| dev(&format!("k{i}"), &format!("很长的设备名称第 {i} 号"), 50))
+            .collect();
+        let tip = tray_tip(&list, &store);
+        assert!(tip.chars().count() <= 128, "len {}", tip.chars().count());
+        assert!(tip.ends_with("…"), "truncation marker missing");
+
+        // empty list keeps the plain app name
+        assert_eq!(tray_tip(&[], &store), "HaloBattery");
+
+        // stale and charging wording
+        let mut d = dev("c", "K380", 12);
+        d.stale = true;
+        assert!(tray_tip(&[d], &store).contains("K380 未应答"));
+        let mut d = dev("d", "HM-22", 100);
+        d.charging = true;
+        assert!(tray_tip(&[d], &store).contains("HM-22 充电中"));
+    }
+
+    #[test]
+    fn tray_tip_uses_rename() {
+        let mut store = store::Store::default();
+        store.renames.insert("a".into(), "我的鼠标".into());
+        let list = vec![dev("a", "ATK 无线鼠标", 60)];
+        assert!(tray_tip(&list, &store).contains("我的鼠标 60%"));
+    }
 }
