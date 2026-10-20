@@ -157,6 +157,7 @@ component DeviceCard inherits Rectangle {
             draft = device.name;
             editing = true;
             name-edit.focus();
+            name-edit.select-all();
         }
     }
 
@@ -202,15 +203,20 @@ component DeviceCard inherits Rectangle {
     }
 
     // ---- in-place rename -------------------------------------------------------
-    // Sits exactly where the name label is. Enter commits; clicking anywhere
-    // else drops focus, which commits too. Esc cancels back to the old name.
-    name-edit := LineEdit {
+    // Borderless TextInput sitting exactly where the name label is - no widget
+    // chrome, no clear button, same size as the label so nothing below is
+    // covered. Enter commits; clicking anywhere else drops focus, which
+    // commits too. Esc cancels back to the old name.
+    name-edit := TextInput {
         visible: editing;
-        x: 36px;
-        y: 5px;
+        x: 38px;
+        y: 10px;
         width: parent.width - 38px - 130px;
-        height: 30px;
+        height: 20px;
         font-size: 14px;
+        color: device.stale ? #6E6E6E : #1A1A1A;
+        vertical-alignment: center;
+        single-line: true;
         text <=> draft;
         changed has-focus => {
             if !self.has-focus && editing {
@@ -219,9 +225,9 @@ component DeviceCard inherits Rectangle {
                 root.rename(draft);
             }
         }
-        accepted(text) => {
+        accepted => {
             editing = false;
-            root.rename(text);
+            root.rename(draft);
         }
         key-pressed(event) => {
             if event.text == Key.Escape {
