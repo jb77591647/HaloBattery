@@ -104,7 +104,7 @@ component DeviceCard inherits Rectangle {
         width: parent.width - 30px;
         height: 1px;
         background: #EDEDED;
-        visible: root.divider && !editing;
+        visible: root.divider;
     }
 
     hover := TouchArea {
@@ -114,9 +114,10 @@ component DeviceCard inherits Rectangle {
         height: parent.height;
     }
 
-    // ---- row content (hidden while renaming) --------------------------------
+    // ---- row content ---------------------------------------------------------
+    // In-place rename: only the name swaps to a borderless LineEdit, the rest
+    // of the row (icon, status, bar) stays visible while editing.
     Image {
-        visible: !editing;
         x: 10px;
         y: 22px;
         width: 20px;
@@ -155,11 +156,11 @@ component DeviceCard inherits Rectangle {
         double-clicked => {
             draft = device.name;
             editing = true;
+            name-edit.focus();
         }
     }
 
     Text {
-        visible: !editing;
         x: parent.width - 124px;
         y: 3px;
         width: 112px;
@@ -176,7 +177,6 @@ component DeviceCard inherits Rectangle {
     }
 
     Text {
-        visible: !editing;
         x: 38px;
         y: 30px;
         width: parent.width - 38px - 72px;
@@ -193,7 +193,6 @@ component DeviceCard inherits Rectangle {
     property <bool> has-note: device.approx != "" && device.level == 0;
 
     BatteryBar {
-        visible: !editing;
         x: 38px;
         y: 48px;
         width: parent.width - 38px - 16px;
@@ -202,40 +201,36 @@ component DeviceCard inherits Rectangle {
         muted: device.stale;
     }
 
-    // ---- rename row ----------------------------------------------------------
-    LineEdit {
+    // ---- in-place rename -------------------------------------------------------
+    // Sits exactly where the name label is. Enter commits; clicking anywhere
+    // else drops focus, which commits too. Esc cancels back to the old name.
+    name-edit := LineEdit {
         visible: editing;
-        x: 8px;
-        y: 16px;
-        width: parent.width - 8px - 128px;
+        x: 36px;
+        y: 5px;
+        width: parent.width - 38px - 130px;
         height: 30px;
-        font-size: 13px;
-        placeholder-text: "设备名称";
+        font-size: 14px;
         text <=> draft;
-    }
-
-    GhostButton {
-        visible: editing;
-        x: parent.width - 116px;
-        y: 19px;
-        width: 52px;
-        height: 24px;
-        primary: true;
-        text: "确定";
-        clicked => {
-            editing = false;
-            root.rename(draft);
+        changed has-focus => {
+            if !self.has-focus && editing {
+                // click-away commit
+                editing = false;
+                root.rename(draft);
+            }
         }
-    }
-
-    GhostButton {
-        visible: editing;
-        x: parent.width - 58px;
-        y: 19px;
-        width: 50px;
-        height: 24px;
-        text: "取消";
-        clicked => { editing = false; }
+        accepted(text) => {
+            editing = false;
+            root.rename(text);
+        }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                editing = false;
+                accept
+            } else {
+                reject
+            }
+        }
     }
 }
 
