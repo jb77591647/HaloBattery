@@ -85,7 +85,12 @@ component GhostButton inherits Rectangle {
 component DeviceCard inherits Rectangle {
     in property <DeviceRow> device;
     in property <bool> divider: false;
+    /// Bumped by any click landing outside a focused rename editor; the row
+    /// treats a change while editing as "the user clicked elsewhere" and
+    /// commits - TouchArea clicks do not move input focus on their own.
+    in property <int> commit-tick;
     callback rename(string);
+    callback click-elsewhere();
 
     // Rename is inline: the row swaps to an input box while editing. A model
     // refresh rebuilds the card and drops the state - acceptable, the edit
@@ -112,6 +117,7 @@ component DeviceCard inherits Rectangle {
         y: 0;
         width: parent.width;
         height: parent.height;
+        clicked => { root.click-elsewhere(); }
     }
 
     // ---- row content ---------------------------------------------------------
@@ -220,7 +226,7 @@ component DeviceCard inherits Rectangle {
         text <=> draft;
         changed has-focus => {
             if !self.has-focus && editing {
-                // click-away commit
+                // click-away commit (focus actually moved)
                 editing = false;
                 root.rename(draft);
             }
@@ -238,6 +244,15 @@ component DeviceCard inherits Rectangle {
             }
         }
     }
+
+    // Any click landing outside the editor bumps commit-tick (TouchArea
+    // clicks do not steal input focus, so has-focus alone misses them).
+    changed commit-tick => {
+        if editing {
+            editing = false;
+            root.rename(draft);
+        }
+    }
 }
 
 export component Flyout inherits Window {
@@ -250,6 +265,10 @@ export component Flyout inherits Window {
     callback close-requested();
     /// The user confirmed a rename for row `index`.
     callback rename(int, string);
+
+    // Clicks on row blanks, header and footer bump this, which commits any
+    // in-place rename still open - see DeviceCard.commit-tick.
+    property <int> commit-tick: 0;
 
     title: "HaloBattery";
     icon: @image-url("../assets/app.png");
@@ -272,6 +291,15 @@ export component Flyout inherits Window {
         border-color: #E1E1E1;
 
         // ---- header -------------------------------------------------------
+        // blank areas outside the refresh button still commit an open rename
+        TouchArea {
+            x: 0;
+            y: 0;
+            width: parent.width - 100px;
+            height: 56px;
+            clicked => { commit-tick += 1; }
+        }
+
         Text {
             x: 16px;
             y: 8px;
@@ -310,6 +338,10 @@ export component Flyout inherits Window {
             width: parent.width;
             height: 64px;
 
+            TouchArea {
+                clicked => { commit-tick += 1; }
+            }
+
             Text {
                 x: 16px;
                 y: 14px;
@@ -341,7 +373,9 @@ export component Flyout inherits Window {
             width: parent.width - 16px;
             device: device;
             divider: i > 0;
+            commit-tick: commit-tick;
             rename(new-name) => { root.rename(i, new-name); }
+            click-elsewhere => { commit-tick += 1; }
         }
 
         // ---- footer -------------------------------------------------------
@@ -350,6 +384,14 @@ export component Flyout inherits Window {
             y: 56px + Math.max(root.devices.length, 1) * 64px;
             width: parent.width;
             height: 44px;
+
+            TouchArea {
+                x: 0;
+                y: 0;
+                width: parent.width - 70px;
+                height: parent.height;
+                clicked => { commit-tick += 1; }
+            }
 
             Text {
                 x: 16px;
