@@ -48,7 +48,7 @@ use std::time::{Duration, Instant};
 
 use slint::{Model, ModelRc, Timer, TimerMode, VecModel};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, POINT};
+use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::CreateMutexW;
@@ -56,7 +56,7 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongW, SetForegroundWindow,
+    FindWindowW, GetForegroundWindow, GetSystemMetrics, GetWindowLongW, SetForegroundWindow,
     SetWindowLongPtrW, GWL_EXSTYLE, SM_CXSCREEN, SM_CYSCREEN, WS_EX_TOOLWINDOW,
 };
 
@@ -67,7 +67,7 @@ slint::include_modules!();
 
 /// Poll cadence floor; the configured interval comes from settings.
 const POLL_MIN: Duration = Duration::from_millis(2000);
-const VERSION: &str = "0.13.0";
+const VERSION: &str = "0.13.1";
 
 /// Every vendor protocol the app knows, in poll order. Adding one is a line
 /// here plus a module - nothing else in the app has to change.
@@ -194,13 +194,9 @@ fn bench() {
 /// Layout preview with sample rows: `halo-battery.exe --demo`.
 fn demo() {
     let ui = Flyout::new().expect("window");
-    let mut first = row_for("HM-22", "headset", "蓝牙 · 已连接 · 剩约 2 小时 08 分", 70, false, false);
-    first.spark = ModelRc::new(VecModel::from(vec![
-        82, 80, 78, 76, 74, 71, 68, 66, 63, 60, 56, 52, 46, 40, 33, 25,
-    ]));
     let rows = vec![
-        first,
-        row_for("MX Master 3S", "mouse", "2.4G · 已连接 · 剩约 3 小时 20 分", 55, false, false),
+        row_for("HM-22", "headset", "蓝牙 · 已连接 · 剩约 2 小时 08 分", 70, false, false),
+        row_for("8K 无线鼠标（Corsair）", "mouse", "2.4G · 已连接 · 剩约 3 小时 20 分", 45, false, false),
         approx_row("Logitech G535", "headset", "2.4G · 已连接", 50, "约 50%（良好）"),
         approx_row(
             "8BitDo Pro 2",
@@ -209,7 +205,6 @@ fn demo() {
             0,
             "仅当 Steam 或游戏占用手柄时显示电量",
         ),
-        row_for("Sony DualSense", "gamepad", "蓝牙 · 已连接", 70, false, false),
         row_for("K380 键盘", "keyboard", "蓝牙 · 未应答，显示上次读数", 12, false, true),
     ];
     ui.set_devices(ModelRc::new(VecModel::from(rows)));
@@ -241,7 +236,6 @@ fn row_for(name: &str, kind: &str, detail: &str, level: i32, charging: bool, sta
         stale,
         approx: "".into(),
         remain: "".into(),
-        spark: ModelRc::default(),
     }
 }
 
@@ -406,14 +400,13 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
                     *devices_now.lock().unwrap() = list.clone();
                     // Plain data only: ModelRc is not Send, so the ViewModel
                     // rows are assembled inside the event-loop closure.
-                    let rows_src: Vec<(Device, String, Vec<i32>, String)> = {
+                    let rows_src: Vec<(Device, String, String)> = {
                         let store = store.lock().unwrap();
                         list.iter()
                             .map(|d| {
                                 (
                                     d.clone(),
                                     store.name_for(&d.key, &d.name).to_owned(),
-                                    spark_levels(&store, &d.key),
                                     store::remain_text(store.remaining_secs(&d.key)),
                                 )
                             })
@@ -457,7 +450,7 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
                         if let Some(ui) = weak.upgrade() {
                             let rows: Vec<DeviceRow> = rows_src
                                 .iter()
-                                .map(|(d, name, spark, remain)| row_vm(d, name, spark, remain))
+                                .map(|(d, name, remain)| row_vm(d, name, remain))
                                 .collect();
                             let model = ModelRc::new(VecModel::from(rows));
                             ui.set_devices(model);
@@ -760,7 +753,7 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
     slint::run_event_loop()
 }
 
-fn row_vm(d: &Device, name: &str, spark: &[i32], remain: &str) -> DeviceRow {
+fn row_vm(d: &Device, name: &str, remain: &str) -> DeviceRow {
     let bus = match d.source {
         Source::Bluetooth => "蓝牙",
         Source::Hid => "2.4G",
@@ -790,25 +783,6 @@ fn row_vm(d: &Device, name: &str, spark: &[i32], remain: &str) -> DeviceRow {
         stale: d.stale,
         approx: d.approx.clone().into(),
         remain: remain.to_owned().into(),
-        spark: ModelRc::new(VecModel::from(spark.to_vec())),
-    }
-}
-
-/// The newest recorded levels, downsampled to SPARK_POINTS bars. History
-/// only stores changes, so the points are unevenly spaced in time - the
-/// chart is a shape of recent drift, not a time axis.
-const SPARK_POINTS: usize = 16;
-
-fn spark_levels(store: &store::Store, key: &str) -> Vec<i32> {
-    match store.history.get(key) {
-        None => Vec::new(),
-        Some(h) if h.len() <= SPARK_POINTS => h.iter().map(|p| p.level as i32).collect(),
-        Some(h) => {
-            let n = h.len();
-            (0..SPARK_POINTS)
-                .map(|i| h[i * (n - 1) / (SPARK_POINTS - 1)].level as i32)
-                .collect()
-        }
     }
 }
 
@@ -881,11 +855,11 @@ fn fit(ui: &impl slint::ComponentHandle, rows: usize) {
     // 56px header + 64px per row + 44px footer, matching the layout in app.slint
     let height = 100.0 + rows.max(1) as f32 * 64.0;
     ui.window()
-        .set_size(slint::LogicalSize::new(336.0, height));
+        .set_size(slint::LogicalSize::new(400.0, height));
 }
 
-/// Bottom-right of the cursor, kept on screen, the way the notification area
-/// flyouts open.
+/// Centered on the screen: the flyout doubles as a quick status check, so it
+/// opens where the eye is.
 ///
 /// The size is computed rather than read back: `window().size()` still holds the
 /// previous frame's value for a moment after `set_size`, and a stale height
@@ -893,7 +867,7 @@ fn fit(ui: &impl slint::ComponentHandle, rows: usize) {
 /// never draws it, so the flyout looked cut off.
 fn place(ui: &impl slint::ComponentHandle, rows: usize) {
     let window = ui.window();
-    let logical = (336.0, 100.0 + rows.max(1) as f32 * 64.0);
+    let logical = (400.0, 100.0 + rows.max(1) as f32 * 64.0);
     window.set_size(slint::LogicalSize::new(logical.0, logical.1));
 
     // window().scale_factor() still reports 1.0 for a moment after the window is
@@ -903,17 +877,8 @@ fn place(ui: &impl slint::ComponentHandle, rows: usize) {
     let w = (logical.0 * scale).round() as i32;
     let h = (logical.1 * scale).round() as i32;
 
-    let mut point = POINT::default();
-    if unsafe { GetCursorPos(&mut point) }.is_err() {
-        return;
-    }
     let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
-    let mut x = point.x - w + 24;
-    let mut y = point.y - h - 8;
-    if y < 8 {
-        y = point.y + 8;
-    }
-    x = x.clamp(8, (sw - w - 8).max(8));
-    y = y.clamp(8, (sh - h - 8).max(8));
+    let x = ((sw - w) / 2).clamp(8, (sw - w - 8).max(8));
+    let y = ((sh - h) / 2).clamp(8, (sh - h - 8).max(8));
     window.set_position(slint::PhysicalPosition::new(x, y));
 }

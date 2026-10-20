@@ -1,6 +1,6 @@
 [package]
 name = "halo-battery"
-version = "0.13.0"
+version = "0.13.1"
 edition = "2021"
 build = "build.rs"
 
@@ -41,6 +41,7 @@ windows = { version = "0.62", features = [
 
 [build-dependencies]
 slint-build = "1.18"
+winresource = "0.1"
 
 [profile.release]
 opt-level = "z"
