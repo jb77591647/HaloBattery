@@ -13,6 +13,7 @@ mod asus;
 mod audeze;
 mod autostart;
 mod bt;
+mod catalog;
 mod corsair;
 mod devices;
 mod eightbitdo;
@@ -79,7 +80,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// Poll cadence floor; the configured interval comes from settings.
 const POLL_MIN: Duration = Duration::from_millis(2000);
-const VERSION: &str = "0.13.2";
+const VERSION: &str = "0.13.4";
 
 /// Every vendor protocol the app knows, in poll order. Adding one is a line
 /// here plus a module - nothing else in the app has to change.
@@ -133,6 +134,10 @@ fn main() {
     }
     if args.iter().any(|a| a == "--settings-preview") {
         settings_preview();
+        return;
+    }
+    if args.iter().any(|a| a == "--supported-preview") {
+        supported_preview();
         return;
     }
     if args.iter().any(|a| a == "--bench") {
@@ -321,6 +326,51 @@ fn probe(verbose: bool) {
     }
 }
 
+/// Fills the supported-devices window from the static catalog. Used once at
+/// startup and by `--supported-preview`.
+fn fill_supported(ui: &SupportedDevices) {
+    let mut rows: Vec<SupportedRow> = Vec::new();
+    let mut total = 0usize;
+    for (brand, models) in catalog::BRANDS {
+        rows.push(SupportedRow {
+            header: true,
+            brand: (*brand).into(),
+            model: "".into(),
+        });
+        for m in *models {
+            rows.push(SupportedRow {
+                header: false,
+                brand: (*brand).into(),
+                model: (*m).into(),
+            });
+        }
+        total += models.len();
+    }
+    ui.set_rows(ModelRc::new(VecModel::from(rows)));
+    ui.set_summary(
+        format!(
+            "共 {} 个厂商 · {} 个型号（含各厂商的接收器与 Dock）",
+            catalog::BRANDS.len(),
+            total
+        )
+        .into(),
+    );
+}
+
+/// `--supported-preview`: the supported-devices window with sample values,
+/// for screenshots without touching the tray.
+fn supported_preview() {
+    let ui = SupportedDevices::new().expect("window");
+    fill_supported(&ui);
+    ui.show().ok();
+    let timer = Timer::default();
+    timer.start(TimerMode::SingleShot, Duration::from_secs(30), || {
+        slint::quit_event_loop().ok();
+    });
+    std::mem::forget(timer);
+    slint::run_event_loop().ok();
+}
+
 fn run(preview: bool) -> Result<(), slint::PlatformError> {
     // one tray icon, one poller
     unsafe {
@@ -333,8 +383,12 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
     let flyout = Flyout::new()?;
     let about = About::new()?;
     let settings_ui = SettingsPage::new()?;
+    let supported = SupportedDevices::new()?;
     let tray = Tray::new()?;
     about.set_version(VERSION.into());
+
+    // ---- 支持的设备窗口：静态目录，启动时填一次
+    fill_supported(&supported);
 
     // ---- state shared with the poller
     let devices_now: Arc<Mutex<Vec<Device>>> = Arc::new(Mutex::new(Vec::new()));
@@ -614,6 +668,30 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
     {
         let weak = settings_ui.as_weak();
         settings_ui.on_close_requested(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.hide().ok();
+            }
+        });
+    }
+
+    // ---- 支持的设备：托盘菜单打开
+    {
+        let weak = supported.as_weak();
+        tray.on_open_supported(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.show().ok();
+                if let Some(h) = window_handle(&ui, w!("HaloBattery 支持的设备")) {
+                    set_opaque(h);
+                    unsafe {
+                        let _ = SetForegroundWindow(h);
+                    }
+                }
+            }
+        });
+    }
+    {
+        let weak = supported.as_weak();
+        supported.on_close_requested(move || {
             if let Some(ui) = weak.upgrade() {
                 ui.hide().ok();
             }

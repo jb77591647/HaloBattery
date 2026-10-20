@@ -8,7 +8,7 @@
 // nested layouts kept handing their leftover space to the first child, which
 // pushed every row ~40px down and squeezed the last device out of the window.
 
-import { AboutSlint, Button, LineEdit, Switch } from "std-widgets.slint";
+import { AboutSlint, Button, LineEdit, ListView, Switch } from "std-widgets.slint";
 
 export struct DeviceRow {
     /// Stable device key ("bt:<mac>", "steelseries:22A1"); what a rename and
@@ -548,6 +548,73 @@ export component SettingsPage inherits Window {
     }
 }
 
+export struct SupportedRow {
+    /// true renders the brand section header, false a model line
+    header: bool,
+    brand: string,
+    model: string,
+}
+
+export component SupportedDevices inherits Window {
+    in property <[SupportedRow]> rows;
+    in property <string> summary;
+    callback close-requested();
+
+    title: "HaloBattery 支持的设备";
+    icon: @image-url("../assets/app.png");
+    width: 420px;
+    height: 560px;
+    background: #F9F9F9;
+    default-font-family: "Microsoft YaHei UI";
+
+    VerticalLayout {
+        padding: 20px;
+        spacing: 10px;
+
+        Text {
+            text: "支持的设备";
+            font-size: 17px;
+            font-weight: 600;
+            color: #1A1A1A;
+        }
+        Text {
+            text: root.summary;
+            font-size: 13px;
+            color: #6E6E6E;
+        }
+
+        Rectangle { height: 1px; background: #E5E5E5; }
+
+        ListView {
+            vertical-stretch: 1;
+
+            for r in root.rows: Rectangle {
+                height: r.header ? 34px : 28px;
+                background: r.header ? #F2F2F2 : transparent;
+                border-radius: 4px;
+
+                Text {
+                    x: r.header ? 10px : 26px;
+                    y: 0;
+                    width: parent.width - self.x - 10px;
+                    height: parent.height;
+                    text: r.header ? r.brand : r.model;
+                    font-size: r.header ? 14px : 13px;
+                    font-weight: r.header ? 600 : 400;
+                    color: r.header ? #1A1A1A : #3D3D3D;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+
+        Button {
+            text: "关闭";
+            clicked => { root.close-requested(); }
+        }
+    }
+}
+
 export component Tray inherits SystemTrayIcon {
     // Replaced from Rust whenever the battery state changes; starts as the
     // static icon so a window with no devices still shows something.
@@ -577,6 +644,10 @@ export component Tray inherits SystemTrayIcon {
             activated => { root.open-settings(); }
         }
         MenuItem {
+            title: "支持的设备…";
+            activated => { root.open-supported(); }
+        }
+        MenuItem {
             title: root.autostart-title;
             activated => { root.toggle-autostart(); }
         }
@@ -596,6 +667,7 @@ export component Tray inherits SystemTrayIcon {
     callback refresh();
     callback toggle-autostart();
     callback open-settings();
+    callback open-supported();
     callback open-about();
     callback quit();
 }
