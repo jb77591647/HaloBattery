@@ -21,15 +21,15 @@ const HISTORY_KEEP: usize = 120;
 /// How long the drain window may reach back before the estimate is stale.
 /// Wireless mice drain a few percent a day, so a meaningful window spans
 /// days, not hours.
-const DRAIN_WINDOW_MAX: u64 = 30 * 24 * 3600;
+const DRAIN_WINDOW_MAX: u64 = 60 * 24 * 3600;
 /// A descent needs this much drop and wall time to mean anything: below it
 /// the slope is quantisation noise (one percent is a lot of minutes).
 const MIN_DROP: u8 = 2;
 const MIN_SPAN: u64 = 600;
 /// Cap on the extrapolation itself. A headset estimate past a day was once
 /// called absurd - wrong for wireless mice, which honestly run for weeks.
-/// Past 30 days the slope says more about quantisation than about battery.
-const REMAIN_MAX: u64 = 30 * 24 * 3600;
+/// Past 60 days the slope says more about quantisation than about battery.
+const REMAIN_MAX: u64 = 60 * 24 * 3600;
 
 /// Slope over the newest non-increasing run of history points. History only
 /// records changes, so a parked device costs nothing here - but it also
@@ -218,7 +218,7 @@ impl Store {
 
     /// Seconds of use left, estimated from the drain slope in the history.
     /// `None` when the data says nothing useful: charging, flat, too short
-    /// a window, or an extrapolation past 30 days (quantisation noise, not
+    /// a window, or an extrapolation past 60 days (quantisation noise, not
     /// battery behaviour).
     pub fn remaining_secs(&self, key: &str) -> Option<u64> {
         remaining_secs_impl(self.history.get(key)?)
@@ -364,7 +364,10 @@ mod tests {
 
         // absurd extrapolation (two percent over weeks) stays hidden
         assert_eq!(remaining_secs_impl(&[pt(5000, 80), pt(0, 78)]), None);
-        // past the 30-day window the slope is not trustworthy either
+        // inside the 60-day window but the extrapolation itself blows past
+        // the cap: ten percent over 45 days means months left, not credible
         assert_eq!(remaining_secs_impl(&[pt(45 * 24 * 60, 70), pt(0, 60)]), None);
+        // past the 60-day window the slope is not trustworthy either
+        assert_eq!(remaining_secs_impl(&[pt(61 * 24 * 60, 70), pt(0, 60)]), None);
     }
 }
