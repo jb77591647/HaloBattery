@@ -19,11 +19,17 @@ use std::path::PathBuf;
 const HISTORY_KEEP: usize = 120;
 
 /// How long the drain window may reach back before the estimate is stale.
-const DRAIN_WINDOW_MAX: u64 = 48 * 3600;
+/// Wireless mice drain a few percent a day, so a meaningful window spans
+/// days, not hours.
+const DRAIN_WINDOW_MAX: u64 = 30 * 24 * 3600;
 /// A descent needs this much drop and wall time to mean anything: below it
 /// the slope is quantisation noise (one percent is a lot of minutes).
 const MIN_DROP: u8 = 2;
 const MIN_SPAN: u64 = 600;
+/// Cap on the extrapolation itself. A headset estimate past a day was once
+/// called absurd - wrong for wireless mice, which honestly run for weeks.
+/// Past 30 days the slope says more about quantisation than about battery.
+const REMAIN_MAX: u64 = 30 * 24 * 3600;
 
 /// Slope over the newest non-increasing run of history points. History only
 /// records changes, so a parked device costs nothing here - but it also
@@ -50,25 +56,36 @@ fn remaining_secs_impl(hist: &[HistoryPoint]) -> Option<u64> {
     }
     let secs_per_percent = span as f64 / drop as f64;
     let remain = secs_per_percent * last.level as f64;
-    if !remain.is_finite() || remain <= 60.0 || remain > 24.0 * 3600.0 {
+    if !remain.is_finite() || remain <= 60.0 || remain > REMAIN_MAX as f64 {
         return None;
     }
     Some(remain as u64)
 }
 
-/// "剩约 45 分钟" / "剩约 2 小时 08 分"; empty when there is no estimate.
+/// "剩约 45 分钟" / "剩约 2 小时 08 分" / "剩约 11 天 18 小时"; empty when
+/// there is no estimate. Day precision kicks in past 48 hours - wireless
+/// mice live on that scale, and minute-level detail there is noise.
 pub fn remain_text(remain: Option<u64>) -> String {
     let Some(secs) = remain else { return String::new() };
     let mins = (secs / 60).max(1);
     if mins < 60 {
         format!("剩约 {mins} 分钟")
-    } else {
+    } else if mins < 60 * 48 {
         let h = mins / 60;
         let m = mins % 60;
         if m == 0 {
             format!("剩约 {h} 小时")
         } else {
             format!("剩约 {h} 小时 {m:02} 分")
+        }
+    } else {
+        let h = mins / 60;
+        let d = h / 24;
+        let rh = h % 24;
+        if rh == 0 {
+            format!("剩约 {d} 天")
+        } else {
+            format!("剩约 {d} 天 {rh} 小时")
         }
     }
 }
@@ -201,8 +218,8 @@ impl Store {
 
     /// Seconds of use left, estimated from the drain slope in the history.
     /// `None` when the data says nothing useful: charging, flat, too short
-    /// a window, or an extrapolation past 24 h (parked devices would show
-    /// absurd numbers).
+    /// a window, or an extrapolation past 30 days (quantisation noise, not
+    /// battery behaviour).
     pub fn remaining_secs(&self, key: &str) -> Option<u64> {
         remaining_secs_impl(self.history.get(key)?)
     }
@@ -337,7 +354,17 @@ mod tests {
         assert_eq!(remaining_secs_impl(&[pt(120, 80), pt(0, 79)]), None);
         assert_eq!(remaining_secs_impl(&[pt(120, 80), pt(0, 80)]), None);
         assert_eq!(remaining_secs_impl(&[pt(1, 80)]), None);
-        // absurd extrapolation (one drop over days) stays hidden
+
+        // the wireless-mouse case: 70 -> 60 over 47 h, ~12 days left. Used
+        // to be swallowed by a 24 h cap, which read as "统计中" forever.
+        let hist = vec![pt(47 * 60, 70), pt(0, 60)];
+        let secs = remaining_secs_impl(&hist).unwrap();
+        assert!((11.5..12.0).contains(&(secs as f64 / 86400.0)), "got {} d", secs as f64 / 86400.0);
+        assert_eq!(remain_text(Some(secs)), "剩约 11 天 18 小时");
+
+        // absurd extrapolation (two percent over weeks) stays hidden
         assert_eq!(remaining_secs_impl(&[pt(5000, 80), pt(0, 78)]), None);
+        // past the 30-day window the slope is not trustworthy either
+        assert_eq!(remaining_secs_impl(&[pt(45 * 24 * 60, 70), pt(0, 60)]), None);
     }
 }
