@@ -26,36 +26,76 @@ const DRAIN_WINDOW_MAX: u64 = 60 * 24 * 3600;
 /// the slope is quantisation noise (one percent is a lot of minutes).
 const MIN_DROP: u8 = 2;
 const MIN_SPAN: u64 = 600;
+/// The drain evidence summed over all legs must span at least this long
+/// before an extrapolation is shown. A fresh history (one short burst after
+/// unboxing or a charge) would otherwise project one heavy session onto the
+/// whole battery - the "6 hours left" that ATK's own 500-hour rating laughs at.
+const MIN_TOTAL_SPAN: u64 = 3600;
 /// Cap on the extrapolation itself. A headset estimate past a day was once
 /// called absurd - wrong for wireless mice, which honestly run for weeks.
 /// Past 60 days the slope says more about quantisation than about battery.
 const REMAIN_MAX: u64 = 60 * 24 * 3600;
 
-/// Slope over the newest non-increasing run of history points. History only
-/// records changes, so a parked device costs nothing here - but it also
-/// means the run can be a single change hours ago; the span checks guard it.
+/// Drain rate from the whole history, not just the newest leg. Each
+/// non-increasing run between charges contributes its drop and span; the
+/// estimate uses the drop-weighted average rate (total span / total drop).
+///
+/// Why not the newest leg alone: a mouse's instantaneous drain is dominated
+/// by what it is doing right now - thirty minutes of 8K gaming extrapolates
+/// to "hours left" while the same device idles for weeks. Summing every leg
+/// weights each observed percent equally, so one frantic session barely
+/// moves a multi-week average, and idle days count too (users want calendar
+/// time, matching how the vendor quotes endurance).
 fn remaining_secs_impl(hist: &[HistoryPoint]) -> Option<u64> {
     if hist.len() < 2 {
         return None;
     }
-    // walk backwards while the level never rises: the current discharge leg
-    let mut start = hist.len() - 1;
-    while start > 0 && hist[start - 1].level >= hist[start].level {
-        start -= 1;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let cutoff = now.saturating_sub(DRAIN_WINDOW_MAX);
+
+    /// A leg counts when its own drop and span clear the noise floor.
+    fn close_leg(run: &[HistoryPoint], legs: &mut Vec<(i64, u64)>) {
+        if run.len() < 2 {
+            return;
+        }
+        let drop = run.first().unwrap().level as i64 - run.last().unwrap().level as i64;
+        let span = run.last().unwrap().ts.saturating_sub(run.first().unwrap().ts);
+        if drop >= MIN_DROP as i64 && span >= MIN_SPAN {
+            legs.push((drop, span));
+        }
     }
-    let run = &hist[start..];
-    if run.len() < 2 {
+
+    // split into non-increasing runs; a rise (charge or a report jump up)
+    // closes the leg. Points outside the window are skipped entirely.
+    let mut legs: Vec<(i64, u64)> = Vec::new();
+    let mut seg_start: Option<usize> = None;
+    for i in 0..hist.len() {
+        if hist[i].ts < cutoff {
+            close_leg(&hist[seg_start.unwrap_or(i)..i], &mut legs);
+            seg_start = None;
+            continue;
+        }
+        if i > 0 && hist[i].level > hist[i - 1].level {
+            close_leg(&hist[seg_start.unwrap_or(i)..i], &mut legs);
+            seg_start = Some(i);
+        } else if seg_start.is_none() {
+            seg_start = Some(i);
+        }
+    }
+    if let Some(s) = seg_start {
+        close_leg(&hist[s..], &mut legs);
+    }
+
+    let total_drop: i64 = legs.iter().map(|(d, _)| d).sum();
+    let total_span: u64 = legs.iter().map(|(_, s)| s).sum();
+    if total_drop < MIN_DROP as i64 || total_span < MIN_TOTAL_SPAN {
         return None;
     }
-    let first = run.first()?;
-    let last = run.last()?;
-    let drop = first.level as i64 - last.level as i64;
-    let span = last.ts.saturating_sub(first.ts);
-    if drop < MIN_DROP as i64 || span < MIN_SPAN || span > DRAIN_WINDOW_MAX {
-        return None;
-    }
-    let secs_per_percent = span as f64 / drop as f64;
-    let remain = secs_per_percent * last.level as f64;
+    let last = hist.last()?;
+    let remain = total_span as f64 / total_drop as f64 * last.level as f64;
     if !remain.is_finite() || remain <= 60.0 || remain > REMAIN_MAX as f64 {
         return None;
     }
@@ -216,10 +256,10 @@ impl Store {
         true
     }
 
-    /// Seconds of use left, estimated from the drain slope in the history.
-    /// `None` when the data says nothing useful: charging, flat, too short
-    /// a window, or an extrapolation past 60 days (quantisation noise, not
-    /// battery behaviour).
+    /// Seconds of use left, estimated from the drop-weighted drain rate over
+    /// the whole history. `None` when the data says nothing useful: charging,
+    /// flat, too short a window, or an extrapolation past 60 days
+    /// (quantisation noise, not battery behaviour).
     pub fn remaining_secs(&self, key: &str) -> Option<u64> {
         remaining_secs_impl(self.history.get(key)?)
     }
@@ -369,5 +409,37 @@ mod tests {
         assert_eq!(remaining_secs_impl(&[pt(45 * 24 * 60, 70), pt(0, 60)]), None);
         // past the 60-day window the slope is not trustworthy either
         assert_eq!(remaining_secs_impl(&[pt(61 * 24 * 60, 70), pt(0, 60)]), None);
+    }
+
+    /// The bug behind "剩约 6 小时 53 分 vs ATK 官方 62~570H": the estimator
+    /// used only the newest leg, so one 32-minute heavy-use burst (70->65)
+    /// projected onto the whole battery. Drop-weighting across all legs lets
+    /// the long 47-hour leg dominate instead.
+    #[test]
+    fn drain_rate_aggregates_across_legs() {
+        // leg A: 70 -> 65 -> 60 over ~38.6 h; leg B (after a rise): 70 -> 65
+        // over 32 min. Total 15 % over 2350 min -> ~7.1 days left at 65 %,
+        // versus 6.9 h if only leg B counted.
+        let hist = vec![
+            pt(2900, 60),
+            pt(2818, 70),
+            pt(2771, 65),
+            pt(500, 60),
+            pt(32, 70),
+            pt(0, 65),
+        ];
+        let secs = remaining_secs_impl(&hist).unwrap();
+        let days = secs as f64 / 86400.0;
+        assert!((6.9..7.3).contains(&days), "got {days} d");
+    }
+
+    /// A fresh history made of one short burst stays "统计中" instead of
+    /// projecting the burst onto the whole battery.
+    #[test]
+    fn fresh_short_burst_shows_nothing() {
+        // 70 -> 65 over 32 min: real slope, absurd extrapolation
+        assert_eq!(remaining_secs_impl(&[pt(32, 70), pt(0, 65)]), None);
+        // and a single point after a charge, naturally
+        assert_eq!(remaining_secs_impl(&[pt(5, 100)]), None);
     }
 }
