@@ -387,10 +387,27 @@ export component Flyout inherits Window {
             y: 56px + i * 64px;
             width: parent.width - 16px;
             device: device;
-            divider: i > 0;
+            // the row hairline is skipped where the section separator takes
+            // over, otherwise the two 1px rules stack into a visible smear
+            divider: i > 0 && i != root.battery-count;
             commit-tick: commit-tick;
             rename(new-name) => { root.rename(i, new-name); }
             click-elsewhere => { commit-tick += 1; }
+        }
+
+        // ---- section separator --------------------------------------------
+        // Battery rows first, the Legion sensor rows are appended to the same
+        // model, so the boundary is `battery-count`. Only drawn when both
+        // groups actually have something in them: with no wireless device the
+        // sensors are the entire list, and a rule right under the header
+        // would read as a stray line.
+        Rectangle {
+            visible: root.battery-count > 0 && root.devices.length > root.battery-count;
+            x: 16px;
+            y: 56px + root.battery-count * 64px;
+            width: parent.width - 32px;
+            height: 1px;
+            background: #DCDCDC;
         }
 
         // ---- footer -------------------------------------------------------

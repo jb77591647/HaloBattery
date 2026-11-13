@@ -85,7 +85,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// Poll cadence floor; the configured interval comes from settings.
 const POLL_MIN: Duration = Duration::from_millis(1000);
-const VERSION: &str = "0.14.1";
+const VERSION: &str = "0.15.0";
 /// How long the floating over-temperature warning stays on screen per firing.
 const WARN_VISIBLE: Duration = Duration::from_secs(5);
 
@@ -132,7 +132,7 @@ fn main() {
         return;
     }
     if args.iter().any(|a| a == "--demo") {
-        demo();
+        demo(args.iter().any(|a| a == "--demo-sensors"));
         return;
     }
     if args.iter().any(|a| a == "--about") {
@@ -223,9 +223,9 @@ fn bench() {
 }
 
 /// Layout preview with sample rows: `halo-battery.exe --demo`.
-fn demo() {
+fn demo(with_sensors: bool) {
     let ui = Flyout::new().expect("window");
-    let rows = vec![
+    let mut rows = vec![
         row_for("HM-22", "headset", "蓝牙 · 已连接 · 剩约 2 小时 08 分", 70, false, false),
         row_for("8K 无线鼠标（Corsair）", "mouse", "2.4G · 已连接 · 剩余时间统计中", 45, false, false),
         approx_row("Logitech G535", "headset", "2.4G · 已连接", 50, "约 50%（良好）"),
@@ -238,10 +238,18 @@ fn demo() {
         ),
         row_for("K380 键盘", "keyboard", "蓝牙 · 未应答，显示上次读数", 12, false, true),
     ];
+    // `--demo-sensors` adds the two Legion rows so the separator between the
+    // wireless section and the sensor section is visible in the preview
+    if with_sensors {
+        rows.push(sensor_row(sensors::Sensor { name: "CPU 温度", key: "cpu", reading: Some((72, 2400)) }));
+        rows.push(sensor_row(sensors::Sensor { name: "GPU 温度", key: "gpu", reading: Some((58, 2300)) }));
+        ui.set_battery_count(rows.len() as i32 - 2);
+    }
+    let row_count = rows.len();
     ui.set_devices(ModelRc::new(VecModel::from(rows)));
     ui.set_updated("17:20:31".into());
     ui.show().ok();
-    place(&ui, 4);
+    place(&ui, row_count);
     decorate_later(ui.as_weak());
     if let Some(h) = window_handle(&ui, w!("HaloBattery")) {
         unsafe {
@@ -557,7 +565,7 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
                                 )
                             })
                             .collect();
-                        (rows, tray_tip(&list, &store))
+                        (rows, tray_tip(&list, &store, &sens_pair))
                     };
                     let battery_count = rows_src.len() as i32;
                     // temperature rows ride along as ViewModel-ready data
@@ -1271,9 +1279,23 @@ fn decorate_warn_later(weak: slint::Weak<TempWarn>) {
 /// Tray hover tooltip, one line per device: "名称 电量%" / "充电中" / "未应答".
 /// NOTIFYICONDATA's szTip holds 128 wchars, so lines are added while the
 /// budget lasts and truncated with an ellipsis line.
-fn tray_tip(list: &[Device], store: &store::Store) -> String {
+/// Tray tooltip: the app name, one line per wireless device, then the two
+/// Legion sensor lines (temperature + fan RPM).
+///
+/// `szTip` is capped at 128 wchar including the terminator, and on a gaming
+/// laptop the sensor lines are the reason to hover at all, so their width is
+/// reserved *first* - a long device list gets truncated, the sensors never do.
+fn tray_tip(list: &[Device], store: &store::Store, sens: &sensors::Pair) -> String {
+    const CAP: isize = 120; // 128 wchar minus terminator, with a little slack
+    let mut tail = String::new();
+    if let Some((cpu, gpu)) = sens {
+        for s in [cpu, gpu] {
+            tail.push_str("\r\n");
+            tail.push_str(&sensor_tip_line(s));
+        }
+    }
     let mut out = String::from("HaloBattery");
-    let mut budget: isize = 118 - out.chars().count() as isize;
+    let mut budget = CAP - out.chars().count() as isize - tail.chars().count() as isize;
     for d in list {
         let name = store.name_for(&d.key, &d.name);
         let state = if d.stale {
@@ -1294,7 +1316,17 @@ fn tray_tip(list: &[Device], store: &store::Store) -> String {
         budget -= cost;
         out.push_str(&line);
     }
+    out.push_str(&tail);
     out
+}
+
+/// One sensor tooltip line: `CPU 63°C 风扇 1700 RPM`. RPM 0 is a real reading
+/// (a stopped fan), so it prints as 0 instead of being hidden.
+fn sensor_tip_line(s: &sensors::Sensor) -> String {
+    match s.reading {
+        Some((t, f)) => format!("{} {}°C 风扇 {} RPM", s.name, t, f),
+        None => format!("{} 读数无效", s.name),
+    }
 }
 
 /// The native window only exists a moment after ; retry briefly instead
@@ -1430,27 +1462,65 @@ mod tests {
     fn tray_tip_lines_and_budget() {
         let store = store::Store::default();
         let list = vec![dev("a", "ATK 无线鼠标", 60), dev("b", "HM-22", 100)];
-        let tip = tray_tip(&list, &store);
+        let tip = tray_tip(&list, &store, &None);
         assert_eq!(tip, "HaloBattery\r\nATK 无线鼠标 60%\r\nHM-22 100%");
 
         // a very long device list must stay inside the 128-wchar szTip budget
         let list: Vec<Device> = (0..40)
             .map(|i| dev(&format!("k{i}"), &format!("很长的设备名称第 {i} 号"), 50))
             .collect();
-        let tip = tray_tip(&list, &store);
+        let tip = tray_tip(&list, &store, &None);
         assert!(tip.chars().count() <= 128, "len {}", tip.chars().count());
         assert!(tip.ends_with("…"), "truncation marker missing");
 
         // empty list keeps the plain app name
-        assert_eq!(tray_tip(&[], &store), "HaloBattery");
+        assert_eq!(tray_tip(&[], &store, &None), "HaloBattery");
 
         // stale and charging wording
         let mut d = dev("c", "K380", 12);
         d.stale = true;
-        assert!(tray_tip(&[d], &store).contains("K380 未应答"));
+        assert!(tray_tip(&[d], &store, &None).contains("K380 未应答"));
         let mut d = dev("d", "HM-22", 100);
         d.charging = true;
-        assert!(tray_tip(&[d], &store).contains("HM-22 充电中"));
+        assert!(tray_tip(&[d], &store, &None).contains("HM-22 充电中"));
+    }
+
+    #[test]
+    fn tray_tip_appends_sensor_lines() {
+        let store = store::Store::default();
+        let sens: sensors::Pair = Some((
+            sensors::Sensor { name: "CPU", key: "lenovo-cpu", reading: Some((63, 1700)) },
+            sensors::Sensor { name: "GPU", key: "lenovo-gpu", reading: Some((43, 0)) },
+        ));
+        let list = vec![dev("a", "ATK 无线鼠标", 60)];
+        let tip = tray_tip(&list, &store, &sens);
+        assert_eq!(
+            tip,
+            "HaloBattery\r\nATK 无线鼠标 60%\r\nCPU 63°C 风扇 1700 RPM\r\nGPU 43°C 风扇 0 RPM"
+        );
+
+        // a broken reading still names the sensor instead of silently
+        // dropping the line - "no data" is information too
+        let sens: sensors::Pair =
+            Some((sensors::Sensor { name: "CPU", key: "k", reading: None }, sensors::Sensor {
+                name: "GPU",
+                key: "k",
+                reading: None,
+            }));
+        assert!(tray_tip(&[], &store, &sens).contains("CPU 读数无效"));
+
+        // sensors must survive a device list that would otherwise eat the
+        // whole 128-wchar budget
+        let many: Vec<Device> = (0..40)
+            .map(|i| dev(&format!("k{i}"), &format!("很长的设备名称第 {i} 号"), 50))
+            .collect();
+        let tip = tray_tip(&many, &store, &Some((
+            sensors::Sensor { name: "CPU", key: "k", reading: Some((63, 1700)) },
+            sensors::Sensor { name: "GPU", key: "k", reading: Some((43, 2300)) },
+        )));
+        assert!(tip.chars().count() <= 128, "len {}", tip.chars().count());
+        assert!(tip.contains("…"), "device list was not truncated");
+        assert!(tip.ends_with("GPU 43°C 风扇 2300 RPM"), "{tip}");
     }
 
     #[test]
@@ -1458,7 +1528,7 @@ mod tests {
         let mut store = store::Store::default();
         store.renames.insert("a".into(), "我的鼠标".into());
         let list = vec![dev("a", "ATK 无线鼠标", 60)];
-        assert!(tray_tip(&list, &store).contains("我的鼠标 60%"));
+        assert!(tray_tip(&list, &store, &None).contains("我的鼠标 60%"));
     }
 
     #[test]
