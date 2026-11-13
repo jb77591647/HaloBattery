@@ -36,10 +36,16 @@ if (-not $isAdmin) {
 
 $user = "$env:USERDOMAIN\$env:USERNAME"
 
-Write-Host "=== 1a. Probe via Invoke-CimMethod (same mi.dll channel as the app) ==="
+Write-Host "=== 1a. Probe via Invoke-CimMethod (instance form, same channel as the app) ==="
 try {
-    $r = Invoke-CimMethod -Namespace "root\WMI" -ClassName LENOVO_OTHER_METHOD -MethodName GetFeatureValue -Arguments @{IDs = [uint32]0x05040000} -ErrorAction Stop
-    Write-Host ("PROBE: OK - CPU temp raw value = " + $r.value)
+    $insts = Get-CimInstance -Namespace "root\WMI" -ClassName LENOVO_OTHER_METHOD -ErrorAction Stop
+    $inst = $insts | Select-Object -First 1
+    if ($null -eq $inst) {
+        Write-Host "PROBE: FAILED - LENOVO_OTHER_METHOD exposes no instances (Legion ACPI surface absent)"
+    } else {
+        $r = Invoke-CimMethod -InputObject $inst -MethodName GetFeatureValue -Arguments @{IDs = [uint32]0x05040000} -ErrorAction Stop
+        Write-Host ("PROBE: OK - CPU temp raw value = " + $r.value)
+    }
 } catch {
     Write-Host ("PROBE: FAILED: " + $_.Exception.Message)
     Write-Host "  (unelevated would be denied; a failure here in ADMIN PS means the Legion ACPI surface is absent)"
@@ -56,6 +62,22 @@ if (Test-Path $traceFile) { Write-Host "--- trace ---"; Get-Content $traceFile }
 Write-Host "=== 2. Stop existing halo-battery process ==="
 Get-Process -Name "halo-battery" -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Seconds 1
+
+Write-Host "=== 2b. Deploy staged build (if present) ==="
+# The release exe is locked while the app runs, so fresh builds land in
+# target-stage first; once the old process is stopped we swap it in.
+$stage = Join-Path $PSScriptRoot "..\target-rel2\release\halo-battery.exe"
+$stage = [System.IO.Path]::GetFullPath($stage)
+if (Test-Path $stage) {
+    if ((Get-Item $stage).LastWriteTime -gt (Get-Item $exe).LastWriteTime) {
+        Copy-Item $stage $exe -Force
+        Write-Host ("OK: deployed staged build -> " + $exe)
+    } else {
+        Write-Host "SKIP: staged build is not newer than the deployed exe"
+    }
+} else {
+    Write-Host "SKIP: no staged build found (keeping current exe)"
+}
 
 Write-Host "=== 3. Remove HKCU Run auto-start (scheduled task takes over) ==="
 Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "HaloBattery" -ErrorAction SilentlyContinue

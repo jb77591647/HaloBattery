@@ -124,12 +124,44 @@ type MiInvoke = unsafe extern "system" fn(
     *mut MiOpaque,     // callbacks (NULL = synchronous)
     *mut MiHandle,     // operation out
 );
+type MiEnumerate = unsafe extern "system" fn(
+    *mut MiHandle,     // session
+    u32,               // flags
+    *mut MiOpaque,     // operation options
+    PCWSTR,            // namespace
+    PCWSTR,            // class name
+    u8,                // keys only
+    *mut MiOpaque,     // callbacks (NULL = synchronous)
+    *mut MiHandle,     // operation out
+);
 
+/// Member order per MI_SessionFT (SDK 10.0.26100 mi.h): Close, GetApplication,
+/// GetInstance, ModifyInstance, CreateInstance, DeleteInstance, Invoke, ...
+/// Trailing entries are skipped.
 #[repr(C)]
 struct MiSessionFT {
     close: MiCloseSession,
-    // entries 1..5 skipped
+    _get_application: usize,
+    _get_instance: usize,
+    _modify_instance: usize,
+    _create_instance: usize,
+    _delete_instance: usize,
     invoke: MiInvoke,
+}
+
+/// Invoke sits at index 6 and EnumerateInstances at index 7 of the same
+/// MI_SessionFT table; this second view gives the enumerate call type-safe
+/// access without overlapping the first view's typed fields.
+#[repr(C)]
+struct MiSessionEnumFT {
+    _close: usize,
+    _get_application: usize,
+    _get_instance: usize,
+    _modify_instance: usize,
+    _create_instance: usize,
+    _delete_instance: usize,
+    _invoke: usize,
+    enumerate: MiEnumerate,
 }
 
 type MiCloseOperation = unsafe extern "system" fn(*mut MiHandle) -> MiResult;
@@ -260,6 +292,12 @@ const GPU_FAN: u32 = 0x0403_0002;
 struct MiHandles {
     app: MiHandle,
     session: MiHandle,
+    /// First `LENOVO_OTHER_METHOD` instance - the method call target. The
+    /// provider rejects class-level (static) invocation with
+    /// WBEM_E_INVALID_METHOD_PARAMETERS (verified both via Invoke-CimMethod
+    /// and the user's admin shell), so the call must ride an instance, the
+    /// same way Voltide's SELECT * + InvokeMethod does.
+    target: *mut MiInst,
 }
 
 pub struct Sensors {
@@ -341,7 +379,54 @@ impl Sensors {
             }
             self.trace_step("06 MI_Application_NewSession done");
 
-            self.session = Some(Box::new(MiHandles { app, session }));
+            // The provider only accepts instance-level invocation, so grab
+            // the first LENOVO_OTHER_METHOD instance as the call target. This
+            // also doubles as the elevation gate: unelevated enumeration is
+            // denied outright (the COM version failed per-call instead; here
+            // the session simply never opens, which is cheaper).
+            let enumft = &*(session.ft as *const MiSessionEnumFT);
+            let mut eop = MiHandle::zeroed();
+            (enumft.enumerate)(
+                &mut session,
+                0,
+                ptr::null_mut(),
+                w!("ROOT\\WMI"),
+                w!("LENOVO_OTHER_METHOD"),
+                0, // full instances, mirroring Voltide's SELECT *
+                ptr::null_mut(),
+                &mut eop,
+            );
+            let mut target: *mut MiInst = ptr::null_mut();
+            if eop.ft != 0 {
+                let opft = &*(eop.ft as *const MiOperationFT);
+                let mut inst: *const MiInst = ptr::null();
+                let mut more: u8 = 0;
+                let mut res: MiResult = 1;
+                let mut errmsg: PCWSTR = PCWSTR::null();
+                let mut details: *const MiInst = ptr::null();
+                let hr = (opft.get_instance)(&mut eop, &mut inst, &mut more, &mut res, &mut errmsg, &mut details);
+                let _ = (opft.close)(&mut eop);
+                if hr == MI_RESULT_OK && res == MI_RESULT_OK && !inst.is_null() {
+                    target = inst as *mut MiInst;
+                } else {
+                    self.trace_step(&format!("07 enumerate hr={hr:#x} result={res:#x} (denied when unelevated)"));
+                }
+            } else {
+                self.trace_step("07 enumerate returned null op.ft");
+            }
+            if target.is_null() {
+                // No instance reachable (unelevated / not a Legion) - tear the
+                // session down and retry on the next poll.
+                if session.ft != 0 {
+                    let ft = &*(session.ft as *const MiSessionFT);
+                    let _ = (ft.close)(&mut session, ptr::null_mut(), None);
+                }
+                let _ = (appft.close)(&mut app);
+                return false;
+            }
+            self.trace_step("07 enumerate LENOVO_OTHER_METHOD done");
+
+            self.session = Some(Box::new(MiHandles { app, session, target }));
             true
         }
     }
@@ -357,8 +442,9 @@ impl Sensors {
             return None;
         };
         let trace = self.trace;
-        let cpu = unsafe { feature(&h.app, &h.session, CPU_TEMP, CPU_FAN, trace) };
-        let gpu = unsafe { feature(&h.app, &h.session, GPU_TEMP, GPU_FAN, trace) };
+        let target = h.target;
+        let cpu = unsafe { feature(&h.app, &h.session, target, CPU_TEMP, CPU_FAN, trace) };
+        let gpu = unsafe { feature(&h.app, &h.session, target, GPU_TEMP, GPU_FAN, trace) };
         Some((
             Sensor { name: "CPU", key: "lenovo-cpu", reading: cpu },
             Sensor { name: "GPU", key: "lenovo-gpu", reading: gpu },
@@ -370,7 +456,10 @@ impl Drop for Sensors {
     fn drop(&mut self) {
         if let Some(mut h) = self.session.take() {
             unsafe {
-                let MiHandles { app, session } = &mut *h;
+                let MiHandles { app, session, target } = &mut *h;
+                if !(*target).is_null() && !(*(*target)).ft.is_null() {
+                    delete_instance(*target);
+                }
                 if session.ft != 0 {
                     let ft = &*(session.ft as *const MiSessionFT);
                     let _ = (ft.close)(session, ptr::null_mut(), None);
@@ -389,12 +478,12 @@ use std::ptr;
 /// One `GetFeatureValue` round trip. The ACPI surface answers even where the
 /// sensor is not plumbed through, so both reads get sanity-checked: temps
 /// outside 1..=120 and fans above 10000 are garbage and reported as None.
-unsafe fn feature(app: &MiHandle, session: &MiHandle, temp_id: u32, fan_id: u32, trace: bool) -> Option<(u8, u32)> {
-    let temp = get_value(app, session, temp_id, trace)?;
+unsafe fn feature(app: &MiHandle, session: &MiHandle, target: *mut MiInst, temp_id: u32, fan_id: u32, trace: bool) -> Option<(u8, u32)> {
+    let temp = get_value(app, session, target, temp_id, trace)?;
     if !temp_ok(temp) {
         return None;
     }
-    let fan = get_value(app, session, fan_id, trace).unwrap_or(-1);
+    let fan = get_value(app, session, target, fan_id, trace).unwrap_or(-1);
     let fan = if fan_ok(fan) { fan as u32 } else { 0 };
     Some((temp as u8, fan))
 }
@@ -411,7 +500,7 @@ fn fan_ok(v: i32) -> bool {
 /// session's Invoke (callbacks NULL makes the operation synchronous, per the
 /// mi.h docs: "the client must call MI_Operation_GetInstance to receive the
 /// object and/or operation return code").
-unsafe fn get_value(app: &MiHandle, session: &MiHandle, id: u32, trace: bool) -> Option<i32> {
+unsafe fn get_value(app: &MiHandle, session: &MiHandle, target: *mut MiInst, id: u32, trace: bool) -> Option<i32> {
     unsafe {
         if session.ft == 0 || app.ft == 0 {
             return None;
@@ -445,14 +534,17 @@ unsafe fn get_value(app: &MiHandle, session: &MiHandle, id: u32, trace: bool) ->
         }
 
         let mut op = MiHandle::zeroed();
+        // Instance-level invocation: the target instance rides inboundInstance
+        // and className stays NULL - the provider rejects the class-level
+        // (static) form with WBEM_E_INVALID_METHOD_PARAMETERS.
         (sessft.invoke)(
             session as *const MiHandle as *mut MiHandle,
             0,
             ptr::null_mut(),
             w!("ROOT\\WMI"),
-            w!("LENOVO_OTHER_METHOD"),
+            PCWSTR::null(),
             w!("GetFeatureValue"),
-            ptr::null(),
+            target as *const MiInst,
             params as *const MiInst,
             ptr::null_mut(),
             &mut op,
