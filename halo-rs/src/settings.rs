@@ -6,7 +6,13 @@
 //! i 10       <- poll interval, seconds
 //! a 1        <- low-battery alert enabled
 //! t 20       <- low-battery threshold, percent
+//! c 1        <- temperature alert enabled
+//! ct 90      <- CPU temperature threshold, °C
+//! gt 85      <- GPU temperature threshold, °C
 //! ```
+//!
+//! Every line is optional: a settings.txt written by an older build simply
+//! misses the temperature keys and gets their defaults.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -16,20 +22,36 @@ use std::path::PathBuf;
 pub const INTERVAL_CHOICES: [u64; 5] = [2, 5, 10, 30, 60];
 /// Low-battery thresholds offered, percent.
 pub const THRESHOLD_CHOICES: [u8; 3] = [15, 20, 30];
+/// Temperature alert thresholds offered, °C.
+pub const TEMP_CHOICES: [u8; 4] = [85, 90, 95, 100];
 
 const DEFAULT_INTERVAL: u64 = 2;
 const DEFAULT_THRESHOLD: u8 = 20;
+const DEFAULT_CPU_TEMP: u8 = 85;
+const DEFAULT_GPU_TEMP: u8 = 85;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
     pub interval_secs: u64,
     pub low_alert: bool,
     pub low_at: u8,
+    /// CPU/GPU over-temperature alerts. On by default: the whole point of the
+    /// sensor cards is noticing a fan that stopped or a blocked intake.
+    pub temp_alert: bool,
+    pub cpu_temp_at: u8,
+    pub gpu_temp_at: u8,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { interval_secs: DEFAULT_INTERVAL, low_alert: false, low_at: DEFAULT_THRESHOLD }
+        Settings {
+            interval_secs: DEFAULT_INTERVAL,
+            low_alert: false,
+            low_at: DEFAULT_THRESHOLD,
+            temp_alert: true,
+            cpu_temp_at: DEFAULT_CPU_TEMP,
+            gpu_temp_at: DEFAULT_GPU_TEMP,
+        }
     }
 }
 
@@ -41,6 +63,12 @@ fn sanitize(mut s: Settings) -> Settings {
     }
     if !THRESHOLD_CHOICES.contains(&s.low_at) {
         s.low_at = DEFAULT_THRESHOLD;
+    }
+    if !TEMP_CHOICES.contains(&s.cpu_temp_at) {
+        s.cpu_temp_at = DEFAULT_CPU_TEMP;
+    }
+    if !TEMP_CHOICES.contains(&s.gpu_temp_at) {
+        s.gpu_temp_at = DEFAULT_GPU_TEMP;
     }
     s
 }
@@ -84,6 +112,16 @@ impl Store {
                 .get("t")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(DEFAULT_THRESHOLD),
+            // an older settings.txt has none of these: keep the defaults
+            temp_alert: fields.get("c").map(|v| v != "0").unwrap_or(true),
+            cpu_temp_at: fields
+                .get("ct")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(DEFAULT_CPU_TEMP),
+            gpu_temp_at: fields
+                .get("gt")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(DEFAULT_GPU_TEMP),
         });
         st
     }
@@ -96,7 +134,15 @@ impl Store {
     fn save(&self) {
         let Some(path) = &self.path else { return };
         let s = &self.settings;
-        let out = format!("i {}\na {}\nt {}\n", s.interval_secs, s.low_alert as u8, s.low_at);
+        let out = format!(
+            "i {}\na {}\nt {}\nc {}\nct {}\ngt {}\n",
+            s.interval_secs,
+            s.low_alert as u8,
+            s.low_at,
+            s.temp_alert as u8,
+            s.cpu_temp_at,
+            s.gpu_temp_at
+        );
         if let Ok(mut f) = std::fs::File::create(path) {
             let _ = f.write_all(out.as_bytes());
         }
@@ -123,22 +169,39 @@ mod tests {
         {
             let mut s = Store::read(Some(path.clone()));
             assert_eq!(s.settings, Settings::default(), "missing file means defaults");
-            s.set(Settings { interval_secs: 30, low_alert: true, low_at: 15 });
+            s.set(Settings {
+                interval_secs: 30,
+                low_alert: true,
+                low_at: 15,
+                temp_alert: false,
+                cpu_temp_at: 95,
+                gpu_temp_at: 100,
+            });
         }
         {
             let s = Store::read(Some(path.clone()));
             assert_eq!(s.settings.interval_secs, 30);
             assert!(s.settings.low_alert);
             assert_eq!(s.settings.low_at, 15);
+            assert!(!s.settings.temp_alert);
+            assert_eq!(s.settings.cpu_temp_at, 95);
+            assert_eq!(s.settings.gpu_temp_at, 100);
         }
         // a hand-edited junk file: unknown values fall back per field, the
         // alert flag is simply "not 0"
         {
-            std::fs::write(&path, b"i 7\na yes\nt 99\n").unwrap();
+            std::fs::write(&path, b"i 7\na yes\nt 99\nct 87\ngt 101\n").unwrap();
             let s = Store::read(Some(path));
             assert_eq!(
                 s.settings,
-                Settings { interval_secs: 2, low_alert: true, low_at: 20 }
+                Settings {
+                    interval_secs: 2,
+                    low_alert: true,
+                    low_at: 20,
+                    temp_alert: true,
+                    cpu_temp_at: 85,
+                    gpu_temp_at: 85,
+                }
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -153,6 +216,10 @@ mod tests {
         assert_eq!(s.settings.interval_secs, 60);
         assert!(!s.settings.low_alert, "absent alert flag stays off");
         assert_eq!(s.settings.low_at, DEFAULT_THRESHOLD);
+        // v0.13.x files predate the temperature keys entirely
+        assert!(s.settings.temp_alert, "temperature alerts default on");
+        assert_eq!(s.settings.cpu_temp_at, DEFAULT_CPU_TEMP);
+        assert_eq!(s.settings.gpu_temp_at, DEFAULT_GPU_TEMP);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

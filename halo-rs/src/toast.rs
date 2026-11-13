@@ -52,9 +52,7 @@ fn xml_escape(s: &str) -> String {
 /// One toast per device crossing the threshold. Fire-and-forget: no
 /// callbacks, the banner has the dismiss buttons Windows adds anyway.
 pub fn low_battery(name: &str, level: u8) {
-    ensure_roinit();
-    ensure_aumid();
-    let xml = format!(
+    show(&format!(
         "<toast scenario=\"reminder\"><visual><binding template=\"ToastGeneric\">\
 <text>HaloBattery 电量低</text>\
 <text>{} 剩余 {}%，记得充电</text>\
@@ -62,9 +60,33 @@ pub fn low_battery(name: &str, level: u8) {
 <audio src=\"ms-winsoundevent:Notification.Default\"/></toast>",
         xml_escape(name),
         level
-    );
+    ));
+}
+
+/// Over-temperature reminder, repeated every 5 minutes while the reading
+/// stays above the threshold (see `thermal`). `label` is "CPU" or "GPU".
+pub fn temp_high(label: &str, temp: i32, threshold: u8) {
+    // Reminder sound rather than Default: this repeats, and the distinct tone
+    // is how it stays recognisable after the third one.
+    show(&format!(
+        "<toast scenario=\"reminder\"><visual><binding template=\"ToastGeneric\">\
+<text>HaloBattery 温度过高</text>\
+<text>{} 当前 {}°C，已超过 {}°C 阈值</text>\
+<text>检查散热出风口、风扇转速与后台负载</text>\
+</binding></visual>\
+<audio src=\"ms-winsoundevent:Notification.Reminder\"/></toast>",
+        xml_escape(label),
+        temp,
+        threshold
+    ));
+}
+
+/// Shared body of every toast: RoInitialize, AUMID, parse, show.
+fn show(xml: &str) {
+    ensure_roinit();
+    ensure_aumid();
     let Ok(doc) = XmlDocument::new() else { return };
-    if doc.LoadXml(&HSTRING::from(xml)).is_err() {
+    if doc.LoadXml(&HSTRING::from(xml.to_string())).is_err() {
         return;
     }
     let Ok(toast) = ToastNotification::CreateToastNotification(&doc) else {

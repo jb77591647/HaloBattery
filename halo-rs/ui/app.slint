@@ -487,16 +487,22 @@ export component SettingsPage inherits Window {
     in property <int> interval;
     in property <bool> low-alert;
     in property <int> low-at;
+    in property <bool> temp-alert;
+    in property <int> cpu-temp-at;
+    in property <int> gpu-temp-at;
 
     callback set-interval(int);
     callback set-low-alert(bool);
     callback set-low-at(int);
+    callback set-temp-alert(bool);
+    callback set-cpu-temp-at(int);
+    callback set-gpu-temp-at(int);
     callback close-requested();
 
     title: "HaloBattery 设置";
     icon: @image-url("../assets/app.png");
     width: 372px;
-    height: 286px;
+    height: 520px;
     background: #F9F9F9;
     default-font-family: "Microsoft YaHei UI";
 
@@ -554,11 +560,150 @@ export component SettingsPage inherits Window {
             wrap: word-wrap;
         }
 
+        Rectangle { height: 1px; background: #E5E5E5; }
+
+        Text {
+            text: "温度提醒（Lenovo 传感器）";
+            font-size: 14px;
+            color: #1A1A1A;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            VerticalLayout {
+                padding-top: 2px;
+                swt := Switch {
+                    checked: root.temp-alert;
+                    toggled => { root.set-temp-alert(swt.checked); }
+                }
+            }
+            Text {
+                text: "高于档位就提醒";
+                font-size: 13px;
+                color: #6E6E6E;
+                vertical-alignment: center;
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: "CPU";
+                width: 34px;
+                font-size: 13px;
+                color: #1A1A1A;
+                vertical-alignment: center;
+            }
+            for t in [85, 90, 95, 100]: GhostButton {
+                text: "\{t}°";
+                sel: root.cpu-temp-at == t;
+                clicked => { root.set-cpu-temp-at(t); }
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: "GPU";
+                width: 34px;
+                font-size: 13px;
+                color: #1A1A1A;
+                vertical-alignment: center;
+            }
+            for t in [85, 90, 95, 100]: GhostButton {
+                text: "\{t}°";
+                sel: root.gpu-temp-at == t;
+                clicked => { root.set-gpu-temp-at(t); }
+            }
+        }
+        Text {
+            text: "超过档位：每 5 分钟一条 Windows 通知，同时每 10 秒弹一次置顶小浮层（不抢焦点，5 秒自动消失）；回落到档位以下 3° 才停止。";
+            font-size: 12px;
+            color: #9A9A9A;
+            wrap: word-wrap;
+        }
+
         Rectangle { vertical-stretch: 1; }
 
         Button {
             text: "关闭";
             clicked => { root.close-requested(); }
+        }
+    }
+}
+
+/// The 10-second over-temperature warning: a small always-on-top card that
+/// never takes focus, so it can appear over a fullscreen game without
+/// dragging the user out of it. Dismissed by a click or by its own 5s timer
+/// (armed in main.rs).
+export component TempWarn inherits Window {
+    in property <string> head;
+    in property <string> body;
+    in property <string> note;
+    callback dismiss();
+
+    title: "HaloBattery 温度警告";
+    icon: @image-url("../assets/app.png");
+    no-frame: true;
+    always-on-top: true;
+    background: #F9F9F9;
+    default-font-family: "Microsoft YaHei UI";
+    width: 340px;
+    height: 96px;
+
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        border-radius: 8px;
+        background: #F9F9F9;
+        border-width: 1px;
+        border-color: #E1E1E1;
+        clip: true;
+
+        // red stripe: this surface only ever shows up when something is hot
+        Rectangle {
+            x: 0;
+            y: 0;
+            width: 4px;
+            height: parent.height;
+            background: #C42B1C;
+        }
+
+        Text {
+            x: 20px;
+            y: 14px;
+            width: parent.width - 40px;
+            height: 22px;
+            text: root.head;
+            font-size: 15px;
+            font-weight: 600;
+            color: #C42B1C;
+            vertical-alignment: center;
+        }
+
+        Text {
+            x: 20px;
+            y: 40px;
+            width: parent.width - 40px;
+            height: 22px;
+            text: root.body;
+            font-size: 14px;
+            color: #1A1A1A;
+            vertical-alignment: center;
+        }
+
+        Text {
+            x: 20px;
+            y: 64px;
+            width: parent.width - 40px;
+            height: 18px;
+            text: root.note;
+            font-size: 11px;
+            color: #9A9A9A;
+            vertical-alignment: center;
+        }
+
+        TouchArea {
+            clicked => { root.dismiss(); }
         }
     }
 }

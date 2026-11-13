@@ -36,6 +36,7 @@ mod sensors;
 mod settings;
 mod steelseries;
 mod store;
+mod thermal;
 mod toast;
 mod trayicon;
 mod wlmouse;
@@ -43,6 +44,7 @@ mod xinput;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -50,7 +52,7 @@ use std::time::{Duration, Instant};
 
 use slint::{Model, ModelRc, Timer, TimerMode, VecModel};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND};
+use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, RECT};
 use windows::Win32::Graphics::Dwm::{
     DwmEnableBlurBehindWindow, DwmSetWindowAttribute, DWM_BB_ENABLE, DWM_BLURBEHIND,
     DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -63,7 +65,9 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetForegroundWindow, GetSystemMetrics, GetWindowLongW, SetForegroundWindow,
-    SetWindowLongPtrW, GWL_EXSTYLE, SM_CXSCREEN, SM_CYSCREEN, WS_EX_TOOLWINDOW,
+    SetWindowLongPtrW, SetWindowPos, SystemParametersInfoW, GWL_EXSTYLE, HWND_TOPMOST, SM_CXSCREEN,
+    SM_CYSCREEN, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 use devices::{Device, Source};
@@ -81,7 +85,9 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// Poll cadence floor; the configured interval comes from settings.
 const POLL_MIN: Duration = Duration::from_millis(2000);
-const VERSION: &str = "0.13.9";
+const VERSION: &str = "0.14.0";
+/// How long the floating over-temperature warning stays on screen per firing.
+const WARN_VISIBLE: Duration = Duration::from_secs(5);
 
 /// Every vendor protocol the app knows, in poll order. Adding one is a line
 /// here plus a module - nothing else in the app has to change.
@@ -178,6 +184,9 @@ fn settings_preview() {
     ui.set_interval(10);
     ui.set_low_alert(true);
     ui.set_low_at(20);
+    ui.set_temp_alert(true);
+    ui.set_cpu_temp_at(90);
+    ui.set_gpu_temp_at(85);
     ui.show().ok();
     let timer = Timer::default();
     timer.start(TimerMode::SingleShot, Duration::from_secs(30), || {
@@ -390,6 +399,7 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
     let about = About::new()?;
     let settings_ui = SettingsPage::new()?;
     let supported = SupportedDevices::new()?;
+    let warn_ui = TempWarn::new()?;
     let tray = Tray::new()?;
     about.set_version(VERSION.into());
 
@@ -411,6 +421,7 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
         let wake = wake.clone();
         let weak = flyout.as_weak();
         let tray_weak = tray.as_weak();
+        let warn_weak = warn_ui.as_weak();
         let store = store.clone();
         let cfg = cfg.clone();
         std::thread::spawn(move || {
@@ -428,10 +439,22 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
             // device keys that already fired a low-battery toast; cleared by
             // charging or by climbing back above threshold + hysteresis
             let mut alerted: HashMap<String, bool> = HashMap::new();
+            // one over-temperature episode per sensor slot; the thresholds are
+            // re-read from settings every poll, so the settings window takes
+            // effect on the next tick
+            let mut hot_cpu = thermal::Alert::new(85);
+            let mut hot_gpu = thermal::Alert::new(85);
             loop {
-                let (interval, low_alert, low_at) = {
+                let (interval, low_alert, low_at, temp_alert, cpu_at, gpu_at) = {
                     let s = lock(&cfg).settings;
-                    (s.interval_secs, s.low_alert, s.low_at)
+                    (
+                        s.interval_secs,
+                        s.low_alert,
+                        s.low_at,
+                        s.temp_alert,
+                        s.cpu_temp_at,
+                        s.gpu_temp_at,
+                    )
                 };
                 let mut list: Vec<Device> = Vec::new();
                 for p in providers.iter_mut() {
@@ -445,6 +468,35 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
                     sensors.poll()
                 });
                 let sens = sensors::snap(&sens_pair);
+
+                // ---- over-temperature alerts ----------------------------------
+                // Both channels ride the same reading, so the toast and the
+                // floating card can never disagree about being hot.
+                if !temp_alert {
+                    hot_cpu.reset();
+                    hot_gpu.reset();
+                } else {
+                    let (cpu_t, gpu_t, cpu_fan, gpu_fan) = match sens_pair {
+                        Some((c, g)) => (
+                            c.reading.map(|(t, _)| t as i32),
+                            g.reading.map(|(t, _)| t as i32),
+                            c.reading.map_or(0, |(_, f)| f),
+                            g.reading.map_or(0, |(_, f)| f),
+                        ),
+                        None => (None, None, 0, 0),
+                    };
+                    hot_cpu.set_threshold(cpu_at);
+                    hot_gpu.set_threshold(gpu_at);
+                    let now = Instant::now();
+                    let fire = hot_cpu.update(cpu_t, now);
+                    if let Some(t) = cpu_t {
+                        dispatch_temp("CPU", fire, t, cpu_at, cpu_fan, &warn_weak);
+                    }
+                    let fire = hot_gpu.update(gpu_t, now);
+                    if let Some(t) = gpu_t {
+                        dispatch_temp("GPU", fire, t, gpu_at, gpu_fan, &warn_weak);
+                    }
+                }
                 // online first, charging next, then by name
                 list.sort_by(|a, b| {
                     b.online
@@ -637,6 +689,9 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
                 ui.set_interval(s.interval_secs as i32);
                 ui.set_low_alert(s.low_alert);
                 ui.set_low_at(s.low_at as i32);
+                ui.set_temp_alert(s.temp_alert);
+                ui.set_cpu_temp_at(s.cpu_temp_at as i32);
+                ui.set_gpu_temp_at(s.gpu_temp_at as i32);
                 ui.show().ok();
                 if let Some(h) = window_handle(&ui, w!("HaloBattery 设置")) {
                     set_opaque(h);
@@ -692,6 +747,62 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
             drop(c);
             if let Some(ui) = weak.upgrade() {
                 ui.set_low_at(at as i32);
+            }
+        });
+    }
+    {
+        let cfg = cfg.clone();
+        let weak = settings_ui.as_weak();
+        settings_ui.on_set_temp_alert(move |on| {
+            let mut c = lock(&cfg);
+            let mut s = c.settings;
+            s.temp_alert = on;
+            c.set(s);
+            drop(c);
+            if let Some(ui) = weak.upgrade() {
+                ui.set_temp_alert(on);
+            }
+        });
+    }
+    {
+        let cfg = cfg.clone();
+        let weak = settings_ui.as_weak();
+        settings_ui.on_set_cpu_temp_at(move |at| {
+            let at = at.clamp(0, 255) as u8;
+            let mut c = lock(&cfg);
+            let mut s = c.settings;
+            s.cpu_temp_at = at;
+            c.set(s);
+            drop(c);
+            // sanitize() may have rejected the value; show what was stored so
+            // the selected button always matches the file.
+            let shown = lock(&cfg).settings.cpu_temp_at;
+            if let Some(ui) = weak.upgrade() {
+                ui.set_cpu_temp_at(shown as i32);
+            }
+        });
+    }
+    {
+        let cfg = cfg.clone();
+        let weak = settings_ui.as_weak();
+        settings_ui.on_set_gpu_temp_at(move |at| {
+            let at = at.clamp(0, 255) as u8;
+            let mut c = lock(&cfg);
+            let mut s = c.settings;
+            s.gpu_temp_at = at;
+            c.set(s);
+            drop(c);
+            let shown = lock(&cfg).settings.gpu_temp_at;
+            if let Some(ui) = weak.upgrade() {
+                ui.set_gpu_temp_at(shown as i32);
+            }
+        });
+    }
+    {
+        let weak = warn_ui.as_weak();
+        warn_ui.on_dismiss(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.hide().ok();
             }
         });
     }
@@ -876,6 +987,12 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
     } else {
         flyout.hide().ok();
     }
+    // The warning card is created and styled off screen now, while nothing is
+    // hot: the first real alert must not be the moment we discover it takes
+    // focus.
+    warn_ui.window().set_position(slint::PhysicalPosition::new(-20000, -20000));
+    warn_ui.show()?;
+    decorate_warn_later(warn_ui.as_weak());
     slint::run_event_loop()
 }
 
@@ -946,6 +1063,164 @@ fn row_vm(d: &Device, name: &str, remain: &str) -> DeviceRow {
 fn clock() -> String {
     let t = unsafe { GetLocalTime() };
     format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond)
+}
+
+// ---------------------------------------------------------------------------
+// Over-temperature alerts
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    /// Kept alive so the 5s hide timer is not dropped - dropping a Slint
+    /// Timer cancels it. Replacing the slot restarts the countdown for the
+    /// next firing, so a fresh warning always gets its full 5 seconds.
+    static WARN_HIDE: RefCell<Option<Timer>> = const { RefCell::new(None) };
+}
+
+/// Fire whichever channels `thermal::Alert` says are due for one sensor.
+///
+/// `toast` goes to a short-lived thread: the first call does RoInitialize and
+/// a COM lookup, and the poller's cadence should not wobble because a banner
+/// had to be rendered. `warn` has to hop to the UI thread anyway.
+fn dispatch_temp(
+    label: &'static str,
+    fire: thermal::Fire,
+    temp: i32,
+    threshold: u8,
+    fan: u32,
+    warn_weak: &slint::Weak<TempWarn>,
+) {
+    if fire.toast {
+        let _ = std::thread::Builder::new().name("temp-toast".into()).spawn(move || {
+            toast::temp_high(label, temp, threshold);
+        });
+    }
+    if fire.warn {
+        let weak = warn_weak.clone();
+        let head = format!("{label} 温度过高");
+        let body = format!("当前 {temp}°C · 阈值 {threshold}°C");
+        let note = if fan > 0 {
+            format!("风扇 {fan} RPM · 每 10 秒提醒，点此关闭")
+        } else {
+            "每 10 秒提醒，点此关闭".to_string()
+        };
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_head(head.into());
+                ui.set_body(body.into());
+                ui.set_note(note.into());
+                show_warn(&ui);
+            }
+        });
+    }
+}
+
+fn show_warn(ui: &TempWarn) {
+    place_warn(ui);
+    ui.show().ok();
+    arm_warn_hide(ui.as_weak());
+}
+
+/// Bottom-right of the work area. SPI_GETWORKAREA already excludes the
+/// taskbar - a card tucked underneath it would be invisible exactly when it
+/// matters.
+fn place_warn(ui: &TempWarn) {
+    let w = ui.window();
+    w.set_size(slint::LogicalSize::new(340.0, 96.0));
+    let scale = unsafe { GetDpiForSystem() } as f32 / 96.0;
+    let mut area = RECT::default();
+    let got = unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut area as *mut RECT as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    let (right, bottom) = if got.is_ok() {
+        (area.right, area.bottom)
+    } else {
+        unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) }
+    };
+    let pw = (340.0 * scale).round() as i32;
+    let ph = (96.0 * scale).round() as i32;
+    w.set_position(slint::PhysicalPosition::new(
+        (right - pw - 16).max(8),
+        (bottom - ph - 16).max(8),
+    ));
+}
+
+fn arm_warn_hide(weak: slint::Weak<TempWarn>) {
+    WARN_HIDE.with(|slot| {
+        let timer = Timer::default();
+        timer.start(TimerMode::SingleShot, WARN_VISIBLE, move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.hide().ok();
+            }
+        });
+        *slot.borrow_mut() = Some(timer);
+    });
+}
+
+/// The warning card must never take focus - it fires every 10 seconds and
+/// stealing activation would yank the user out of a fullscreen game, which is
+/// exactly the situation it is meant to warn about. WS_EX_NOACTIVATE makes
+/// ShowWindow leave activation alone; TOOLWINDOW keeps it out of Alt-Tab.
+fn decorate_warn(hwnd: HWND) {
+    set_opaque(hwnd);
+    unsafe {
+        let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        SetWindowLongPtrW(
+            hwnd,
+            GWL_EXSTYLE,
+            (style | WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0) as isize,
+        );
+        const DWMWCP_ROUND: u32 = 2;
+        let pref: u32 = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &pref as *const u32 as *const _,
+            std::mem::size_of::<u32>() as u32,
+        );
+        // A new ex-style only takes effect after a frame change; re-asserting
+        // topmost in the same call covers both.
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// The card needs its HWND styled *before* the first alert, otherwise the
+/// first firing would activate. Show it off screen once, style it, hide it.
+fn decorate_warn_later(weak: slint::Weak<TempWarn>) {
+    let attempts = Rc::new(RefCell::new(0u32));
+    let timer = Rc::new(Timer::default());
+    let handle = timer.clone();
+    let counter = attempts.clone();
+    timer.start(TimerMode::Repeated, Duration::from_millis(60), move || {
+        let Some(ui) = weak.upgrade() else {
+            handle.stop();
+            return;
+        };
+        if let Some(hwnd) = window_handle(&ui, w!("HaloBattery 温度警告")) {
+            decorate_warn(hwnd);
+            ui.hide().ok();
+            handle.stop();
+            return;
+        }
+        let mut n = counter.borrow_mut();
+        *n += 1;
+        if *n > 25 {
+            handle.stop();
+        }
+    });
+    std::mem::forget(timer);
 }
 
 /// Tray hover tooltip, one line per device: "名称 电量%" / "充电中" / "未应答".
