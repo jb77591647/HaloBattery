@@ -51,21 +51,14 @@ try {
     Write-Host "  (unelevated would be denied; a failure here in ADMIN PS means the Legion ACPI surface is absent)"
 }
 
-Write-Host "=== 1b. Verify WMI channel (--sensors) ==="
-Remove-Item $traceFile -ErrorAction SilentlyContinue
-& $exe --sensors
-$sensorFile = Join-Path $env:APPDATA "HaloBattery\sensors.txt"
-$traceFile = Join-Path $env:APPDATA "HaloBattery\sensors-trace.txt"
-if (Test-Path $sensorFile) { Get-Content $sensorFile } else { Write-Host "WARN: sensor output not created: $sensorFile" }
-if (Test-Path $traceFile) { Write-Host "--- trace ---"; Get-Content $traceFile }
-
-Write-Host "=== 2. Stop existing halo-battery process ==="
+Write-Host "=== 1b. Stop existing halo-battery process ==="
 Get-Process -Name "halo-battery" -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Seconds 1
 
-Write-Host "=== 2b. Deploy staged build (if present) ==="
+Write-Host "=== 1c. Deploy staged build (if present) ==="
 # The release exe is locked while the app runs, so fresh builds land in
-# target-stage first; once the old process is stopped we swap it in.
+# target-rel2 first; once the old process is stopped we swap it in - so the
+# verification below (1d) always exercises the NEWEST build.
 $stage = Join-Path $PSScriptRoot "..\target-rel2\release\halo-battery.exe"
 $stage = [System.IO.Path]::GetFullPath($stage)
 if (Test-Path $stage) {
@@ -79,10 +72,19 @@ if (Test-Path $stage) {
     Write-Host "SKIP: no staged build found (keeping current exe)"
 }
 
-Write-Host "=== 3. Remove HKCU Run auto-start (scheduled task takes over) ==="
+Write-Host "=== 1d. Full-link verification (--sensors, elevated, newest build) ==="
+Remove-Item $traceFile -ErrorAction SilentlyContinue
+& $exe --sensors
+Write-Host ("exit code: " + $LASTEXITCODE)
+$sensorFile = Join-Path $env:APPDATA "HaloBattery\sensors.txt"
+$traceFile = Join-Path $env:APPDATA "HaloBattery\sensors-trace.txt"
+if (Test-Path $sensorFile) { Get-Content $sensorFile } else { Write-Host "WARN: sensor output not created: $sensorFile" }
+if (Test-Path $traceFile) { Write-Host "--- trace ---"; Get-Content $traceFile }
+
+Write-Host "=== 2. Remove HKCU Run auto-start (scheduled task takes over) ==="
 Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "HaloBattery" -ErrorAction SilentlyContinue
 
-Write-Host "=== 4. Register scheduled task HaloBattery (logon trigger, highest) ==="
+Write-Host "=== 3. Register scheduled task HaloBattery (logon trigger, highest) ==="
 $action = New-ScheduledTaskAction -Execute $exe
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
 $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
@@ -93,7 +95,7 @@ if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne $null) {
     exit 1
 }
 
-Write-Host "=== 5. Start via scheduled task ==="
+Write-Host "=== 4. Start via scheduled task ==="
 Start-ScheduledTask -TaskName "HaloBattery"
 
 Start-Sleep -Seconds 5

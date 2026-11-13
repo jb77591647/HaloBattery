@@ -322,7 +322,11 @@ pub struct Sensors {
 
 impl Sensors {
     pub fn new() -> Sensors {
-        Sensors { session: None, trace: false }
+        Sensors {
+            session: None,
+            // console mode sets this directly; GUI mode opts in via env var
+            trace: std::env::var_os("HALO_SENSORS_TRACE").is_some(),
+        }
     }
 
     fn trace_step(&self, msg: &str) {
@@ -426,6 +430,7 @@ impl Sensors {
                     let chr = (clft.clone)(inst, &mut owned);
                     if chr == MI_RESULT_OK && !owned.is_null() {
                         target = owned;
+                        self.trace_step("07 clone ok");
                     } else {
                         self.trace_step(&format!("07 MI_Instance_Clone FAILED hr={chr:#x}"));
                     }
@@ -479,16 +484,28 @@ impl Drop for Sensors {
         if let Some(mut h) = self.session.take() {
             unsafe {
                 let MiHandles { app, session, target } = &mut *h;
+                if self.trace {
+                    trace_now("drop: begin");
+                }
                 if !(*target).is_null() && !(*(*target)).ft.is_null() {
                     delete_instance(*target);
+                }
+                if self.trace {
+                    trace_now("drop: target deleted");
                 }
                 if session.ft != 0 {
                     let ft = &*(session.ft as *const MiSessionFT);
                     let _ = (ft.close)(session, ptr::null_mut(), None);
                 }
+                if self.trace {
+                    trace_now("drop: session closed");
+                }
                 if app.ft != 0 {
                     let ft = &*(app.ft as *const MiApplicationFT);
                     let _ = (ft.close)(app);
+                }
+                if self.trace {
+                    trace_now("drop: app closed");
                 }
             }
         }
@@ -544,6 +561,9 @@ unsafe fn get_value(app: &MiHandle, session: &MiHandle, target: *mut MiInst, id:
             }
             return None;
         }
+        if trace {
+            trace_now("  inst NewInstance done");
+        }
         let val = MiValue { uint32: id, _rest: [0; 56] };
         let instft = &*(*params).ft;
         let hr = (instft.add_element)(params, w!("IDs"), &val as *const MiValue, MI_UINT32, MI_FLAG_IN);
@@ -553,6 +573,9 @@ unsafe fn get_value(app: &MiHandle, session: &MiHandle, target: *mut MiInst, id:
             }
             delete_instance(params);
             return None;
+        }
+        if trace {
+            trace_now("  inst AddElement done");
         }
 
         let mut op = MiHandle::zeroed();
@@ -571,6 +594,9 @@ unsafe fn get_value(app: &MiHandle, session: &MiHandle, target: *mut MiInst, id:
             ptr::null_mut(),
             &mut op,
         );
+        if trace {
+            trace_now(&format!("  invoke submitted id={id:#x} op.ft={:#x}", op.ft));
+        }
 
         let mut out: Option<i32> = None;
         if op.ft != 0 {
@@ -581,26 +607,36 @@ unsafe fn get_value(app: &MiHandle, session: &MiHandle, target: *mut MiInst, id:
             let mut errmsg: PCWSTR = PCWSTR::null();
             let mut details: *const MiInst = ptr::null();
             let hr = (opft.get_instance)(&mut op, &mut inst, &mut more, &mut res, &mut errmsg, &mut details);
-            if trace && (hr != MI_RESULT_OK || res != MI_RESULT_OK) {
-                trace_now(&format!("  invoke id={id:#x} get_instance hr={hr:#x} result={res:#x}"));
+            if trace {
+                trace_now(&format!("  invoke id={id:#x} get_instance hr={hr:#x} result={res:#x} inst_null={}", inst.is_null()));
             }
             if hr == MI_RESULT_OK && res == MI_RESULT_OK && !inst.is_null() {
                 let outft = &*(*inst).ft;
                 let mut value = MiValue::zeroed();
                 let mut ty: MiType = 0;
                 let hr = (outft.get_element)(inst, w!("value"), &mut value, &mut ty, ptr::null_mut(), ptr::null_mut());
-                if hr == MI_RESULT_OK && ty == MI_UINT32 {
-                    out = Some(value.uint32 as i32);
-                } else if trace {
+                if trace {
                     trace_now(&format!("  inst GetElement(value) hr={hr:#x} type={ty}"));
                 }
+                if hr == MI_RESULT_OK && ty == MI_UINT32 {
+                    out = Some(value.uint32 as i32);
+                }
+            }
+            if trace {
+                trace_now("  invoke op closing");
             }
             let _ = (opft.close)(&mut op);
+            if trace {
+                trace_now("  invoke op closed");
+            }
         } else if trace {
             trace_now("  invoke returned null op.ft");
         }
 
         delete_instance(params);
+        if trace {
+            trace_now("  params deleted");
+        }
         out
     }
 }
