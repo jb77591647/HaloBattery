@@ -2,22 +2,23 @@
 #
 # Legion ACPI WMI (root\WMI -> LENOVO_OTHER_METHOD) is only visible to
 # elevated processes, so the sensor cards require halo-battery.exe to run
-# with highest privileges. Same approach as Voltide: a scheduled task
-# (logon trigger / highest run level) auto-starts it elevated, no UAC
-# prompt at logon.
+# with administrator rights. Since v0.15.2 that is the APP's own job: on
+# startup it re-launches itself elevated via ShellExecuteW("runas"). So there
+# is NO scheduled task any more - autostart is the tray menu switch
+# ("开机自启"), which writes HKCU Run and therefore also self-elevates.
 #
-# What this script does:
+# This script is now only an UPDATER (and it removes the legacy task once):
 #   1. Probe the Legion WMI method via Invoke-CimMethod (the same mi.dll
 #      channel the app uses - no COM CLSID dependency) and run --sensors
 #      verification (CPU/GPU temp + fan RPM, plus a per-step trace)
 #   2. Stop any running halo-battery process
-#   3. Remove the HKCU Run auto-start entry (avoid a non-elevated instance
-#      grabbing the single-instance mutex at logon)
-#   4. Register scheduled task "HaloBattery" (logon trigger, highest level)
-#   5. Start it immediately via the scheduled task
+#   3. Copy the staged build over the deployed exe
+#   4. Unregister the legacy "HaloBattery" scheduled task (one-time cleanup)
+#   5. Report the autostart (HKCU Run) state - never modifies it
+#   6. Start the exe directly
 #
-# Rollback: Unregister-ScheduledTask -TaskName "HaloBattery" -Confirm:$false,
-# then start the exe normally, or re-enable "auto start" from the tray menu.
+# It has to be an ADMIN shell because the running instance is elevated: a
+# normal shell cannot stop it, and cannot overwrite a locked exe.
 
 $ErrorActionPreference = "Stop"
 $exe = Join-Path $PSScriptRoot "..\target\release\halo-battery.exe"
@@ -33,8 +34,6 @@ if (-not $isAdmin) {
     Write-Host "ERROR: please run this script from an ADMIN PowerShell (right-click PowerShell -> Run as Administrator)"
     exit 1
 }
-
-$user = "$env:USERDOMAIN\$env:USERNAME"
 
 Write-Host "=== 1a. Probe via Invoke-CimMethod (instance form, same channel as the app) ==="
 try {
@@ -95,31 +94,28 @@ if (Test-Path $stdout) { Write-Host "--- stdout ---"; Get-Content $stdout }
 if (Test-Path $sensorFile) { Write-Host "--- sensors.txt ---"; Get-Content $sensorFile } else { Write-Host "WARN: sensor output not created: $sensorFile" }
 if (Test-Path $traceFile) { Write-Host "--- trace ---"; Get-Content $traceFile } else { Write-Host "WARN: no trace file (the probe died before writing anything)" }
 
-Write-Host "=== 2. Remove HKCU Run auto-start (scheduled task takes over) ==="
-Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "HaloBattery" -ErrorAction SilentlyContinue
-
-Write-Host "=== 3. Register scheduled task HaloBattery (logon trigger, highest) ==="
-$action = New-ScheduledTaskAction -Execute $exe
-# No -User here on purpose: a UserId on the logon trigger only matches that exact
-# account string, and it silently fails for other logon types (RDP vs console vs
-# autologon). A bare logon trigger fires for any interactive logon, which is what
-# we want on a single-user machine.
-$trigger = New-ScheduledTaskTrigger -AtLogOn
-$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
-# StartWhenAvailable: if the logon event was missed (machine busy, task service
-# still starting), run as soon as possible instead of waiting for the next logon.
-$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit 0 -StartWhenAvailable
-Register-ScheduledTask -TaskName "HaloBattery" -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
-if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne $null) {
-    Write-Host "ERROR: Register-ScheduledTask failed, exit code $LASTEXITCODE"
-    exit 1
+Write-Host "=== 2. Remove legacy scheduled task (autostart now lives in HKCU Run) ==="
+# 旧机制：登录触发 + 最高权限。留着它就会和"exe 自己提权"重复启动两份，
+# 而且任务里记的是绝对路径，exe 换目录后就是一个指向旧文件的僵尸任务。
+$task = Get-ScheduledTask -TaskName "HaloBattery" -ErrorAction SilentlyContinue
+if ($task) {
+    Unregister-ScheduledTask -TaskName "HaloBattery" -Confirm:$false -ErrorAction SilentlyContinue
+    Write-Host "OK: unregistered scheduled task HaloBattery"
+} else {
+    Write-Host "SKIP: no scheduled task HaloBattery (already clean)"
 }
-$reg = Get-ScheduledTask -TaskName "HaloBattery"
-$trg = $reg.Triggers | Select-Object -First 1
-Write-Host ("registered: state=" + $reg.State + " trigger-user='" + $trg.UserId + "' runlevel=" + $reg.Principal.RunLevel)
 
-Write-Host "=== 4. Start via scheduled task ==="
-Start-ScheduledTask -TaskName "HaloBattery"
+Write-Host "=== 3. Autostart (HKCU Run) - reported only, never modified ==="
+$runPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+$runValue = (Get-ItemProperty -Path $runPath -Name "HaloBattery" -ErrorAction SilentlyContinue).HaloBattery
+if ($runValue) {
+    Write-Host ("autostart: ON  -> " + $runValue)
+} else {
+    Write-Host "autostart: OFF - turn it on from the tray menu (right-click tray icon -> the 开机自启 entry)"
+}
+
+Write-Host "=== 4. Start the exe (this shell is elevated, so the app inherits it) ==="
+Start-Process -FilePath $exe
 
 Start-Sleep -Seconds 5
 $p = @(Get-Process -Name "halo-battery" -ErrorAction SilentlyContinue)
@@ -135,9 +131,7 @@ if ($p.Count -gt 0) {
     }
     Write-Host "DONE: click the tray icon - CPU / GPU temp cards (with fan RPM) should appear in the popup."
 } else {
-    $info = Get-ScheduledTaskInfo -TaskName "HaloBattery"
-    Write-Host "WARN: process not started. LastTaskResult=" $info.LastTaskResult
-    Write-Host "Retry with: Start-ScheduledTask -TaskName HaloBattery"
+    Write-Host "WARN: process not started - read the startup log below."
 }
 
 Write-Host "=== 5. Startup log (newest first) ==="

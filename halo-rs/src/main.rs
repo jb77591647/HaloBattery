@@ -16,6 +16,7 @@ mod bt;
 mod catalog;
 mod corsair;
 mod devices;
+mod elevate;
 mod eightbitdo;
 mod gwolves;
 mod hid;
@@ -86,7 +87,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// Poll cadence floor; the configured interval comes from settings.
 const POLL_MIN: Duration = Duration::from_millis(1000);
-const VERSION: &str = "0.15.1";
+const VERSION: &str = "0.15.2";
 /// How long the floating over-temperature warning stays on screen per firing.
 const WARN_VISIBLE: Duration = Duration::from_secs(5);
 
@@ -167,6 +168,26 @@ fn main() {
         return;
     }
     let preview = args.iter().any(|a| a == "--preview");
+    // 温度/风扇只有管理员令牌能读（root\WMI 的 Legion ACPI）。以前靠计划任务
+    // 在登录时给最高权限，现在自己提权：未提权就拉起一份提权副本再退出。
+    // 放在所有 CLI 分支之后，`--sensors` / `--scan` 这些诊断命令不会被
+    // 悄悄换成另一个进程执行。
+    if !startlog::is_elevated() && !args.iter().any(|a| a == elevate::MARKER) {
+        let mut tries = 0;
+        loop {
+            if elevate::relaunch(&args) {
+                startlog::note("not elevated: handed over to an elevated copy, exiting this one");
+                return;
+            }
+            tries += 1;
+            startlog::note(format!("WARN: elevation failed (attempt {tries}), asking the user"));
+            // 弹窗最多问 3 次：用户点「取消」是他的选择，一个提示框不该挡住启动。
+            if tries >= 3 || !elevate::ask_retry() {
+                startlog::note("WARN: continuing WITHOUT elevation - temperature cards will be missing");
+                break;
+            }
+        }
+    }
     if let Err(e) = run(preview) {
         // GUI 子系统没有 stderr，这行以前等于写进虚空。
         startlog::note(format!("fatal: {e}"));
