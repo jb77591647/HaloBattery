@@ -52,8 +52,15 @@ try {
 }
 
 Write-Host "=== 1b. Stop existing halo-battery process ==="
-Get-Process -Name "halo-battery" -ErrorAction SilentlyContinue | Stop-Process -Force
-Start-Sleep -Seconds 1
+# Wait for the exe to actually be released - 1c replaces it, and a handle that
+# is still open turns the copy into ERROR_SHARING_VIOLATION.
+for ($i = 0; $i -lt 10; $i++) {
+    $running = @(Get-Process -Name "halo-battery" -ErrorAction SilentlyContinue)
+    if ($running.Count -eq 0) { break }
+    $running | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 500
+}
+Write-Host ("stopped " + $running.Count + " instance(s)")
 
 Write-Host "=== 1c. Deploy staged build (if present) ==="
 # The release exe is locked while the app runs, so fresh builds land in
@@ -73,13 +80,20 @@ if (Test-Path $stage) {
 }
 
 Write-Host "=== 1d. Full-link verification (--sensors, elevated, newest build) ==="
-Remove-Item $traceFile -ErrorAction SilentlyContinue
-& $exe --sensors
-Write-Host ("exit code: " + $LASTEXITCODE)
+# The exe is a windows-subsystem binary: invoking it with '&' returns at once
+# and leaves $LASTEXITCODE empty, which is how an earlier run of this script
+# ended up reading a STALE sensors.txt from a previous session and reporting
+# the old verdict as if it were fresh. Start-Process -Wait actually waits, and
+# both output files are cleared first so any line printed below is this run's.
 $sensorFile = Join-Path $env:APPDATA "HaloBattery\sensors.txt"
 $traceFile = Join-Path $env:APPDATA "HaloBattery\sensors-trace.txt"
-if (Test-Path $sensorFile) { Get-Content $sensorFile } else { Write-Host "WARN: sensor output not created: $sensorFile" }
-if (Test-Path $traceFile) { Write-Host "--- trace ---"; Get-Content $traceFile }
+Remove-Item $sensorFile, $traceFile -ErrorAction SilentlyContinue
+$stdout = Join-Path $env:TEMP "halo-sensors-stdout.txt"
+$proc = Start-Process -FilePath $exe -ArgumentList "--sensors" -NoNewWindow -Wait -PassThru -RedirectStandardOutput $stdout
+Write-Host ("exit code: " + $proc.ExitCode)
+if (Test-Path $stdout) { Write-Host "--- stdout ---"; Get-Content $stdout }
+if (Test-Path $sensorFile) { Write-Host "--- sensors.txt ---"; Get-Content $sensorFile } else { Write-Host "WARN: sensor output not created: $sensorFile" }
+if (Test-Path $traceFile) { Write-Host "--- trace ---"; Get-Content $traceFile } else { Write-Host "WARN: no trace file (the probe died before writing anything)" }
 
 Write-Host "=== 2. Remove HKCU Run auto-start (scheduled task takes over) ==="
 Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "HaloBattery" -ErrorAction SilentlyContinue
@@ -99,9 +113,17 @@ Write-Host "=== 4. Start via scheduled task ==="
 Start-ScheduledTask -TaskName "HaloBattery"
 
 Start-Sleep -Seconds 5
-$p = Get-Process -Name "halo-battery" -ErrorAction SilentlyContinue
-if ($p) {
-    Write-Host ("OK: halo-battery running, pid=" + $p.Id)
+$p = @(Get-Process -Name "halo-battery" -ErrorAction SilentlyContinue)
+if ($p.Count -gt 0) {
+    Write-Host ("OK: halo-battery running, " + $p.Count + " instance(s)")
+    foreach ($one in $p) {
+        $started = ""
+        try { $started = $one.StartTime.ToString("HH:mm:ss") } catch { $started = "?" }
+        Write-Host ("   pid=" + $one.Id + " started=" + $started)
+    }
+    if ($p.Count -gt 1) {
+        Write-Host "NOTE: more than one instance - the single-instance mutex did not catch it (report this)."
+    }
     Write-Host "DONE: click the tray icon - CPU / GPU temp cards (with fan RPM) should appear in the popup."
 } else {
     $info = Get-ScheduledTaskInfo -TaskName "HaloBattery"

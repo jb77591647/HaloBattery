@@ -103,7 +103,16 @@ type MiNewInstance = unsafe extern "system" fn(
 struct MiApplicationFT {
     close: MiCloseApp,
     new_session: MiNewSession,
-    // entries 2..3 skipped (offsets of the members above are unaffected)
+    /// **MI_ApplicationFT index 2 is NewHostedProvider, not NewInstance.**
+    /// Treating it as NewInstance is a silent disaster: NewHostedProvider takes
+    /// (namespace, providerName, mi_Main fn-ptr, extendedError, provider out)
+    /// and writes a hosted-provider handle through whatever it finds in the
+    /// 5th slot - we handed it an `MI_Instance**`, so it wrote a pointer into
+    /// unmapped memory (access violation) and, when the write landed, corrupted
+    /// the heap (ntdll c0000374 on the way out). Verified against
+    /// SDK 10.0.26100 mi.h line 6042: Close, NewSession, NewHostedProvider,
+    /// NewInstance, NewDestinationOptions, ...
+    _new_hosted_provider: usize,
     new_instance: MiNewInstance,
 }
 
@@ -674,6 +683,14 @@ fn appdata_dir() -> Option<std::path::PathBuf> {
 /// windows_subsystem="windows" exe has no reliable console, the file is what
 /// the elevated deploy script and tooling read.
 pub fn console_print() {
+    // A crash mid-probe used to leave the PREVIOUS run's findings on disk,
+    // which reads exactly like a fresh answer - the deploy script has already
+    // been fooled by that once. Reset both files up front: an aborted run now
+    // leaves "SENSORS=RUNNING" behind, which cannot be mistaken for a result.
+    if let Some(dir) = appdata_dir() {
+        let _ = std::fs::write(dir.join("sensors-trace.txt"), b"");
+        let _ = std::fs::write(dir.join("sensors.txt"), b"SENSORS=RUNNING\n");
+    }
     let mut lines: Vec<String> = Vec::new();
     let mut s = Sensors::new();
     s.trace = true;
