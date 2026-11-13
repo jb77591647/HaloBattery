@@ -19,13 +19,13 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 
 /// Poll intervals offered in the settings window, seconds.
-pub const INTERVAL_CHOICES: [u64; 5] = [2, 5, 10, 30, 60];
+pub const INTERVAL_CHOICES: [u64; 4] = [1, 2, 5, 10];
 /// Low-battery thresholds offered, percent.
 pub const THRESHOLD_CHOICES: [u8; 3] = [15, 20, 30];
 /// Temperature alert thresholds offered, °C.
 pub const TEMP_CHOICES: [u8; 4] = [85, 90, 95, 100];
 
-const DEFAULT_INTERVAL: u64 = 2;
+const DEFAULT_INTERVAL: u64 = 1;
 const DEFAULT_THRESHOLD: u8 = 20;
 const DEFAULT_CPU_TEMP: u8 = 85;
 const DEFAULT_GPU_TEMP: u8 = 85;
@@ -170,7 +170,7 @@ mod tests {
             let mut s = Store::read(Some(path.clone()));
             assert_eq!(s.settings, Settings::default(), "missing file means defaults");
             s.set(Settings {
-                interval_secs: 30,
+                interval_secs: 5,
                 low_alert: true,
                 low_at: 15,
                 temp_alert: false,
@@ -180,7 +180,7 @@ mod tests {
         }
         {
             let s = Store::read(Some(path.clone()));
-            assert_eq!(s.settings.interval_secs, 30);
+            assert_eq!(s.settings.interval_secs, 5);
             assert!(s.settings.low_alert);
             assert_eq!(s.settings.low_at, 15);
             assert!(!s.settings.temp_alert);
@@ -195,7 +195,7 @@ mod tests {
             assert_eq!(
                 s.settings,
                 Settings {
-                    interval_secs: 2,
+                    interval_secs: 1,
                     low_alert: true,
                     low_at: 20,
                     temp_alert: true,
@@ -211,9 +211,9 @@ mod tests {
     fn partial_file_keeps_defaults() {
         let dir = temp_dir("partial");
         let path = dir.join("settings.txt");
-        std::fs::write(&path, b"i 60\n").unwrap();
+        std::fs::write(&path, b"i 10\n").unwrap();
         let s = Store::read(Some(path));
-        assert_eq!(s.settings.interval_secs, 60);
+        assert_eq!(s.settings.interval_secs, 10);
         assert!(!s.settings.low_alert, "absent alert flag stays off");
         assert_eq!(s.settings.low_at, DEFAULT_THRESHOLD);
         // v0.13.x files predate the temperature keys entirely

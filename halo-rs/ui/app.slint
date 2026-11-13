@@ -524,8 +524,8 @@ export component SettingsPage inherits Window {
         }
         HorizontalLayout {
             spacing: 8px;
-            for t in [2, 5, 10, 30, 60]: GhostButton {
-                text: t == 2 ? "2 秒" : "\{t} 秒";
+            for t in [1, 2, 5, 10]: GhostButton {
+                text: "\{t} 秒";
                 sel: root.interval == t;
                 clicked => { root.set-interval(t); }
             }

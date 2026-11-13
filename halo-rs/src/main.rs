@@ -84,8 +84,8 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// Poll cadence floor; the configured interval comes from settings.
-const POLL_MIN: Duration = Duration::from_millis(2000);
-const VERSION: &str = "0.14.0";
+const POLL_MIN: Duration = Duration::from_millis(1000);
+const VERSION: &str = "0.14.1";
 /// How long the floating over-temperature warning stays on screen per firing.
 const WARN_VISIBLE: Duration = Duration::from_secs(5);
 
