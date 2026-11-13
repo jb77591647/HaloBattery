@@ -11,32 +11,218 @@
 //!   0x04030002  GPU fan (RPM)
 //! ```
 //!
-//! The ACPI WMI instances are only visible to an **elevated** caller - without
-//! admin rights enumerating them is denied outright. `Sensors::poll` therefore
+//! The transport is **mi.dll** (the Microsoft Management Infrastructure client
+//! behind PowerShell's `Invoke-CimMethod`) loaded at runtime - NOT the raw
+//! COM/WbemLocator path. Rationale: this machine's WMI COM registrations
+//! (`CLSID_WbemLocator {4590F811-...}` and family) were wiped by some cleanup
+//! tool, so `CoCreateInstance` fails with REGDB_E_CLASSNOTREG even elevated,
+//! while every mi.dll-based client (Get-CimInstance, Voltide) works fine.
+//!
+//! The ACPI WMI methods are only visible to an **elevated** caller - without
+//! admin rights invoking them is denied outright. `Sensors::poll` therefore
 //! quietly yields `None` when unelevated and the battery cards keep working;
 //! see tools/deploy-elevated.ps1 for the scheduled-task launch that gets here
 //! without a UAC prompt.
 //!
-//! Everything lives on the poller thread: COM apartment and IWbemServices are
-//! created there and never cross threads, which keeps the raw interface
-//! pointers happy. windows 0.62 ships the raw WMI bindings only - no VARIANT
-//! conversion helpers, no CLSID constants - so the unions and the locator GUID
-//! are built by hand below.
+//! Everything lives on the poller thread: the MI application/session handles
+//! are Box-pinned there and never cross threads. The mi.h ABI is ported by
+//! hand below (function-table structs with exact member order from the
+//! Windows SDK 10.0.26100 mi.h); unused entries are skipped - only the
+//! offsets of the members we call matter.
 
-use windows::core::{w, BSTR, GUID};
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoInitializeSecurity, CoSetProxyBlanket, CLSCTX_ALL,
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL,
-    RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_IMP_LEVEL_IMPERSONATE,
-};
-use windows::Win32::System::Rpc::{RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE};
-use windows::Win32::System::Variant::{
-    VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BSTR, VT_I4, VT_UI4,
-};
-use windows::Win32::System::Wmi::{
-    IWbemClassObject, IWbemContext, IWbemLocator, IWbemServices, WBEM_FLAG_FORWARD_ONLY,
-    WBEM_GENERIC_FLAG_TYPE, WBEM_INFINITE,
-};
+use std::ffi::c_void;
+use std::sync::OnceLock;
+use windows::core::{s, w, PCWSTR};
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+
+// ---------------------------------------------------------------------------
+// mi.h ABI port (x64, UNICODE build)
+// ---------------------------------------------------------------------------
+
+type MiResult = u32;
+type MiType = u32;
+const MI_RESULT_OK: MiResult = 0;
+const MI_UINT32: MiType = 5;
+const MI_FLAG_IN: u32 = 1 << 13;
+
+/// CIM value buffer - oversized stand-in for the `MI_Value` union (the C union
+/// is at most 40-ish bytes; every member we touch lives in the first 4). Being
+/// oversized makes reads *into* it safe for any type the server may write.
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+struct MiValue {
+    uint32: u32,
+    _rest: [u8; 56],
+}
+impl MiValue {
+    fn zeroed() -> Self {
+        MiValue { uint32: 0, _rest: [0; 56] }
+    }
+}
+
+/// The 24-byte handle structs: `{ u64 reserved1, ptrdiff_t reserved2, ft }`.
+/// All three share the shape; the internals live in `reserved` and rely on the
+/// handle staying at a stable address, hence the `Box` in `Sensors`.
+#[repr(C)]
+struct MiHandle {
+    reserved1: u64,
+    reserved2: isize,
+    ft: usize,
+}
+impl MiHandle {
+    fn zeroed() -> Self {
+        MiHandle { reserved1: 0, reserved2: 0, ft: 0 }
+    }
+}
+
+/// Opaque handles/decls we only ever pass as NULL.
+#[repr(C)]
+struct MiOpaque {
+    _field: usize,
+}
+
+type MiCloseApp = unsafe extern "system" fn(*mut MiHandle) -> MiResult;
+type MiNewSession = unsafe extern "system" fn(
+    *mut MiHandle,     // application
+    PCWSTR,            // protocol (NULL = default)
+    PCWSTR,            // destination (NULL = local machine)
+    *mut MiOpaque,     // destination options
+    *mut MiOpaque,     // session callbacks
+    *mut *mut MiInst,  // extended error
+    *mut MiHandle,     // session out
+) -> MiResult;
+type MiNewInstance = unsafe extern "system" fn(
+    *mut MiHandle,     // application
+    PCWSTR,            // class name
+    *const MiOpaque,   // class decl (NULL = dynamic instance)
+    *mut *mut MiInst,  // instance out
+) -> MiResult;
+
+#[repr(C)]
+struct MiApplicationFT {
+    close: MiCloseApp,
+    new_session: MiNewSession,
+    // entries 2..3 skipped (offsets of the members above are unaffected)
+    new_instance: MiNewInstance,
+}
+
+type MiCloseSession = unsafe extern "system" fn(
+    *mut MiHandle, // session
+    *mut c_void,   // completion context
+    Option<unsafe extern "system" fn(*mut c_void)>, // completion callback
+) -> MiResult;
+type MiInvoke = unsafe extern "system" fn(
+    *mut MiHandle,     // session
+    u32,               // flags
+    *mut MiOpaque,     // operation options
+    PCWSTR,            // namespace
+    PCWSTR,            // class name
+    PCWSTR,            // method name
+    *const MiInst,     // inbound instance (target)
+    *const MiInst,     // inbound properties (method parameters)
+    *mut MiOpaque,     // callbacks (NULL = synchronous)
+    *mut MiHandle,     // operation out
+);
+
+#[repr(C)]
+struct MiSessionFT {
+    close: MiCloseSession,
+    // entries 1..5 skipped
+    invoke: MiInvoke,
+}
+
+type MiCloseOperation = unsafe extern "system" fn(*mut MiHandle) -> MiResult;
+type MiGetInstanceResult = unsafe extern "system" fn(
+    *mut MiHandle,       // operation
+    *mut *const MiInst,  // instance out
+    *mut u8,             // more results
+    *mut MiResult,       // result code
+    *mut PCWSTR,         // error message
+    *mut *const MiInst,  // completion details
+) -> MiResult;
+
+#[repr(C)]
+struct MiOperationFT {
+    close: MiCloseOperation,
+    cancel: usize,
+    get_session: usize,
+    get_instance: MiGetInstanceResult,
+}
+
+type MiAddElement = unsafe extern "system" fn(
+    *mut MiInst,      // self
+    PCWSTR,           // name
+    *const MiValue,   // value
+    MiType,           // type
+    u32,              // flags
+) -> MiResult;
+type MiGetElement = unsafe extern "system" fn(
+    *const MiInst,    // self
+    PCWSTR,           // name
+    *mut MiValue,     // value out
+    *mut MiType,      // type out
+    *mut u32,         // flags out
+    *mut u32,         // index out
+) -> MiResult;
+type MiDelete = unsafe extern "system" fn(*mut MiInst) -> MiResult;
+
+/// Member order per MI_InstanceFT: Clone, Destruct, Delete, IsA, GetClassName,
+/// SetNameSpace, GetNameSpace, GetElementCount, AddElement, SetElement, ...
+/// Trailing entries are skipped.
+#[repr(C)]
+struct MiInstanceFT {
+    _clone: usize,
+    _destruct: usize,
+    _delete: usize,
+    _isa: usize,
+    _get_class_name: usize,
+    _set_namespace: usize,
+    _get_namespace: usize,
+    _get_element_count: usize,
+    add_element: MiAddElement,
+    _set_element: usize,
+    _set_element_at: usize,
+    get_element: MiGetElement,
+}
+
+/// The delete entry sits at index 2; a second view onto the same table keeps
+/// both accesses type-safe without overlapping field positions.
+#[repr(C)]
+struct MiInstanceDeleteFT {
+    _clone: usize,
+    _destruct: usize,
+    delete: MiDelete,
+}
+
+#[repr(C)]
+struct MiInst {
+    ft: *const MiInstanceFT,
+}
+
+/// `MI_Application_InitializeV1` - the one real export we need.
+type MiInitialize = unsafe extern "system" fn(
+    u32,               // flags
+    PCWSTR,            // application id
+    *mut *mut MiInst,  // extended error
+    *mut MiHandle,     // application out
+) -> MiResult;
+
+static MI_INITIALIZE: OnceLock<Option<MiInitialize>> = OnceLock::new();
+
+/// Loads mi.dll and resolves `MI_Application_InitializeV1` once; `None` when
+/// the DLL is absent (non-Windows-core setups are not supported anyway).
+fn mi_initialize() -> Option<MiInitialize> {
+    *MI_INITIALIZE.get_or_init(|| unsafe {
+        let lib = LoadLibraryA(s!("mi.dll")).ok()?;
+        let proc = GetProcAddress(lib, s!("MI_Application_InitializeV1"))?;
+        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, MiInitialize>(proc))
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Sensor plumbing (public API unchanged from the COM version)
+// ---------------------------------------------------------------------------
 
 /// One sensor row: `reading` is None when the ACPI call answers but the
 /// sensor is not plumbed through on this BIOS.
@@ -69,45 +255,17 @@ const GPU_TEMP: u32 = 0x0505_0000;
 const CPU_FAN: u32 = 0x0403_0001;
 const GPU_FAN: u32 = 0x0403_0002;
 
-/// CLSID_WbemLocator - the GUID constant is gone from windows 0.62, so it is
-/// spelled out here (wbemcli.h: 4590F811-1D3B-11D2-895B-00C04FB984FB).
-const CLSID_WBEM_LOCATOR: GUID = GUID::from_u128(0x4590f811_1d3b_11d2_895b_00c04fb984fb);
-
-/// A `VT_UI4` VARIANT, hand-assembled: windows 0.62 exposes the raw union.
-fn var_u32(v: u32) -> VARIANT {
-    VARIANT {
-        Anonymous: VARIANT_0 {
-            Anonymous: core::mem::ManuallyDrop::new(VARIANT_0_0 {
-                vt: VT_UI4,
-                wReserved1: 0,
-                wReserved2: 0,
-                wReserved3: 0,
-                Anonymous: VARIANT_0_0_0 { ulVal: v },
-            }),
-        },
-    }
-}
-
-/// The scalar in a VARIANT that came back from WMI; -1 for anything we do
-/// not understand (the sanity windows below then discard it).
-unsafe fn variant_scalar(var: &VARIANT) -> i32 {
-    unsafe {
-        let header = &var.Anonymous.Anonymous;
-        let value = &header.Anonymous;
-        if header.vt == VT_I4 {
-            value.lVal
-        } else if header.vt == VT_UI4 {
-            value.ulVal as i32
-        } else {
-            -1
-        }
-    }
+/// Box-pinned MI handles: the internals hang internal state off `reserved`,
+/// so both handles must stay at fixed addresses for the session's lifetime.
+struct MiHandles {
+    app: MiHandle,
+    session: MiHandle,
 }
 
 pub struct Sensors {
-    /// WMI session: the services pointer plus the object path of the
-    /// LENOVO_OTHER_METHOD singleton instance.
-    session: Option<(IWbemServices, BSTR)>,
+    /// MI application + session, created once and retried on failure so a
+    /// later-elevated run picks the sensors up without a restart.
+    session: Option<Box<MiHandles>>,
     /// console mode writes a per-step trace next to the findings file, so a
     /// hang or abort on an exotic machine can be diagnosed from the log.
     trace: bool,
@@ -132,16 +290,7 @@ impl Sensors {
         }
     }
 
-    /// HRESULT as `0x........` for the trace; two's-complement hex prints the
-    /// classic 8-digit code (e.g. 0x80040154 REGDB_E_CLASSNOTREG).
-    fn hr(r: &windows::core::Result<()>) -> String {
-        match r {
-            Ok(()) => "ok".to_string(),
-            Err(e) => format!("hr={:#x}", e.code().0),
-        }
-    }
-
-    /// Opens the WMI session once; a failed open is retried every poll so a
+    /// Opens the MI session once; a failed open is retried every poll so a
     /// later-elevated run picks the sensors up without a restart.
     fn connect(&mut self) -> bool {
         if self.session.is_some() {
@@ -149,124 +298,50 @@ impl Sensors {
         }
         unsafe {
             self.trace_step("01 enter connect");
-            // Apartment init on the poller thread. Another component may have
-            // already chosen a model or security level - both are fine to
-            // ignore, WMI only needs *a* MTA.
+            // Apartment init on the poller thread - MI's local stack may end
+            // up riding on COM; failure (already initialized differently) is
+            // non-fatal.
             let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
             self.trace_step(&format!("02 CoInitializeEx hr={:#x}", hr.0));
-            static SECURITY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if !SECURITY.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                // Process-wide, first caller wins; failures are non-fatal.
-                let sec = CoInitializeSecurity(
-                    None,
-                    -1,
-                    None,
-                    None,
-                    RPC_C_AUTHN_LEVEL_DEFAULT,
-                    RPC_C_IMP_LEVEL_IMPERSONATE,
-                    None,
-                    EOAC_NONE,
-                    None,
-                );
-                self.trace_step(&format!("03 CoInitializeSecurity {}", Self::hr(&sec)));
-            }
-            let res = CoCreateInstance::<Option<&windows::core::IUnknown>, IWbemLocator>(
-                &CLSID_WBEM_LOCATOR,
-                None,
-                CLSCTX_ALL,
-            );
-            let locator = match res {
-                Ok(l) => {
-                    self.trace_step("04 CoCreateInstance done (CLSCTX_ALL)");
-                    l
-                }
-                Err(e) => {
-                    self.trace_step(&format!(
-                        "04 CoCreateInstance FAILED hr={:#x} (CLSCTX_ALL)",
-                        e.code().0
-                    ));
-                    // One retry scoped to in-proc servers: some hardened setups
-                    // reject the broad activation context outright.
-                    match CoCreateInstance::<Option<&windows::core::IUnknown>, IWbemLocator>(
-                        &CLSID_WBEM_LOCATOR,
-                        None,
-                        CLSCTX_INPROC_SERVER,
-                    ) {
-                        Ok(l) => {
-                            self.trace_step("04 CoCreateInstance done (retry INPROC_SERVER)");
-                            l
-                        }
-                        Err(e2) => {
-                            self.trace_step(&format!(
-                                "04 CoCreateInstance FAILED hr={:#x} (retry INPROC_SERVER)",
-                                e2.code().0
-                            ));
-                            return false;
-                        }
-                    }
-                }
-            };
-            let res = locator.ConnectServer(
-                &BSTR::from("ROOT\\WMI"),
-                &BSTR::default(),
-                &BSTR::default(),
-                &BSTR::default(),
-                0,
-                &BSTR::default(),
-                None::<&IWbemContext>,
-            );
-            let Ok(services) = res.map_err(|e| {
-                self.trace_step(&format!("05 ConnectServer FAILED hr={:#x}", e.code().0));
-                e
-            }) else {
+
+            let Some(init) = mi_initialize() else {
+                self.trace_step("03 mi.dll load FAILED (mi.dll absent?)");
                 return false;
             };
-            self.trace_step("05 ConnectServer done");
-            let _ = CoSetProxyBlanket(
-                &services,
-                RPC_C_AUTHN_WINNT,
-                RPC_C_AUTHZ_NONE,
-                PCWSTR_NULL,
-                RPC_C_AUTHN_LEVEL_CALL,
-                RPC_C_IMP_LEVEL_IMPERSONATE,
-                None,
-                EOAC_NONE,
+            self.trace_step("03 mi.dll loaded");
+
+            let mut app = MiHandle::zeroed();
+            let hr = init(0, PCWSTR::null(), ptr::null_mut(), &mut app);
+            if hr != MI_RESULT_OK {
+                self.trace_step(&format!("04 MI_Application_InitializeV1 FAILED hr={hr:#x}"));
+                return false;
+            }
+            self.trace_step("04 MI_Application_InitializeV1 done");
+
+            if app.ft == 0 {
+                self.trace_step("05 Initialize returned null ft");
+                return false;
+            }
+            let appft = &*(app.ft as *const MiApplicationFT);
+
+            let mut session = MiHandle::zeroed();
+            let hr = (appft.new_session)(
+                &mut app,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut session,
             );
-            // Find the singleton instance path. Non-elevated enumeration is
-            // denied outright, which lands in the same "no sensors" bucket.
-            let res = services.ExecQuery(
-                &BSTR::from("WQL"),
-                &BSTR::from("SELECT * FROM LENOVO_OTHER_METHOD"),
-                WBEM_FLAG_FORWARD_ONLY,
-                None::<&IWbemContext>,
-            );
-            let Ok(enum_) = res.map_err(|e| {
-                self.trace_step(&format!("06 ExecQuery FAILED hr={:#x}", e.code().0));
-                e
-            }) else {
-                return false;
-            };
-            self.trace_step("06 ExecQuery done");
-            let mut slot: [Option<IWbemClassObject>; 1] = [None];
-            let mut returned = 0u32;
-            if enum_.Next(WBEM_INFINITE, &mut slot, &mut returned).is_err() || returned == 0 {
-                self.trace_step("07 enum Next FAILED/EMPTY");
+            if hr != MI_RESULT_OK {
+                self.trace_step(&format!("06 MI_Application_NewSession FAILED hr={hr:#x}"));
+                let _ = (appft.close)(&mut app);
                 return false;
             }
-            self.trace_step("07 enum Next done");
-            let Some(obj) = slot[0].take() else { return false };
-            let mut var = VARIANT::default();
-            if obj.Get(w!("__PATH"), 0, &mut var, None, None).is_err() {
-                self.trace_step("08 Get __PATH FAILED");
-                return false;
-            }
-            self.trace_step("08 Get __PATH done");
-            if var.Anonymous.Anonymous.vt != VT_BSTR {
-                return false;
-            }
-            let bstr = &var.Anonymous.Anonymous.Anonymous.bstrVal;
-            let path = BSTR::from_wide(&**bstr);
-            self.session = Some((services, path));
+            self.trace_step("06 MI_Application_NewSession done");
+
+            self.session = Some(Box::new(MiHandles { app, session }));
             true
         }
     }
@@ -278,29 +353,48 @@ impl Sensors {
         if !self.connect() {
             return None;
         }
-        let Some((services, path)) = self.session.as_ref() else {
+        let Some(h) = self.session.as_ref() else {
             return None;
         };
-        unsafe {
-            let cpu = feature(services, path, CPU_TEMP, CPU_FAN);
-            let gpu = feature(services, path, GPU_TEMP, GPU_FAN);
-            Some((
-                Sensor { name: "CPU", key: "lenovo-cpu", reading: cpu },
-                Sensor { name: "GPU", key: "lenovo-gpu", reading: gpu },
-            ))
+        let trace = self.trace;
+        let cpu = unsafe { feature(&h.app, &h.session, CPU_TEMP, CPU_FAN, trace) };
+        let gpu = unsafe { feature(&h.app, &h.session, GPU_TEMP, GPU_FAN, trace) };
+        Some((
+            Sensor { name: "CPU", key: "lenovo-cpu", reading: cpu },
+            Sensor { name: "GPU", key: "lenovo-gpu", reading: gpu },
+        ))
+    }
+}
+
+impl Drop for Sensors {
+    fn drop(&mut self) {
+        if let Some(mut h) = self.session.take() {
+            unsafe {
+                let MiHandles { app, session } = &mut *h;
+                if session.ft != 0 {
+                    let ft = &*(session.ft as *const MiSessionFT);
+                    let _ = (ft.close)(session, ptr::null_mut(), None);
+                }
+                if app.ft != 0 {
+                    let ft = &*(app.ft as *const MiApplicationFT);
+                    let _ = (ft.close)(app);
+                }
+            }
         }
     }
 }
 
+use std::ptr;
+
 /// One `GetFeatureValue` round trip. The ACPI surface answers even where the
 /// sensor is not plumbed through, so both reads get sanity-checked: temps
 /// outside 1..=120 and fans above 10000 are garbage and reported as None.
-unsafe fn feature(services: &IWbemServices, path: &BSTR, temp_id: u32, fan_id: u32) -> Option<(u8, u32)> {
-    let temp = get_value(services, path, temp_id)?;
+unsafe fn feature(app: &MiHandle, session: &MiHandle, temp_id: u32, fan_id: u32, trace: bool) -> Option<(u8, u32)> {
+    let temp = get_value(app, session, temp_id, trace)?;
     if !temp_ok(temp) {
         return None;
     }
-    let fan = get_value(services, path, fan_id).unwrap_or(-1);
+    let fan = get_value(app, session, fan_id, trace).unwrap_or(-1);
     let fan = if fan_ok(fan) { fan as u32 } else { 0 };
     Some((temp as u8, fan))
 }
@@ -313,39 +407,109 @@ fn fan_ok(v: i32) -> bool {
     (0..=10000).contains(&v)
 }
 
-unsafe fn get_value(services: &IWbemServices, path: &BSTR, id: u32) -> Option<i32> {
+/// Synchronous `LENOVO_OTHER_METHOD.GetFeatureValue(IDs) -> value` via the
+/// session's Invoke (callbacks NULL makes the operation synchronous, per the
+/// mi.h docs: "the client must call MI_Operation_GetInstance to receive the
+/// object and/or operation return code").
+unsafe fn get_value(app: &MiHandle, session: &MiHandle, id: u32, trace: bool) -> Option<i32> {
     unsafe {
-        let mut obj: Option<IWbemClassObject> = None;
-        services
-            .GetObject(path, WBEM_GENERIC_FLAG_TYPE(0), None::<&IWbemContext>, Some(&mut obj), None)
-            .ok()?;
-        let obj = obj?;
-        let mut in_def: Option<IWbemClassObject> = None;
-        let mut out_def: Option<IWbemClassObject> = None;
-        obj.GetMethod(w!("GetFeatureValue"), 0, &mut in_def, &mut out_def).ok()?;
-        let in_obj = in_def?.SpawnInstance(0).ok()?;
-        in_obj.Put(w!("IDs"), 0, &var_u32(id), 0).ok()?;
-        let mut out: Option<IWbemClassObject> = None;
-        services
-            .ExecMethod(
-                path,
-                &BSTR::from("GetFeatureValue"),
-                WBEM_GENERIC_FLAG_TYPE(0),
-                None::<&IWbemContext>,
-                &in_obj,
-                Some(&mut out),
-                None,
-            )
-            .ok()?;
-        let out = out?;
-        let mut var = VARIANT::default();
-        out.Get(w!("value"), 0, &mut var, None, None).ok()?;
-        Some(variant_scalar(&var))
+        if session.ft == 0 || app.ft == 0 {
+            return None;
+        }
+        let appft = &*(app.ft as *const MiApplicationFT);
+        let sessft = &*(session.ft as *const MiSessionFT);
+
+        // In-parameters instance: a dynamic instance carrying `IDs`.
+        let mut params: *mut MiInst = ptr::null_mut();
+        let hr = (appft.new_instance)(
+            app as *const MiHandle as *mut MiHandle,
+            w!("GetFeatureValue"),
+            ptr::null(),
+            &mut params,
+        );
+        if hr != MI_RESULT_OK || params.is_null() {
+            if trace {
+                trace_now(&format!("  inst NewInstance FAILED hr={hr:#x}"));
+            }
+            return None;
+        }
+        let val = MiValue { uint32: id, _rest: [0; 56] };
+        let instft = &*(*params).ft;
+        let hr = (instft.add_element)(params, w!("IDs"), &val as *const MiValue, MI_UINT32, MI_FLAG_IN);
+        if hr != MI_RESULT_OK {
+            if trace {
+                trace_now(&format!("  inst AddElement FAILED hr={hr:#x}"));
+            }
+            delete_instance(params);
+            return None;
+        }
+
+        let mut op = MiHandle::zeroed();
+        (sessft.invoke)(
+            session as *const MiHandle as *mut MiHandle,
+            0,
+            ptr::null_mut(),
+            w!("ROOT\\WMI"),
+            w!("LENOVO_OTHER_METHOD"),
+            w!("GetFeatureValue"),
+            ptr::null(),
+            params as *const MiInst,
+            ptr::null_mut(),
+            &mut op,
+        );
+
+        let mut out: Option<i32> = None;
+        if op.ft != 0 {
+            let opft = &*(op.ft as *const MiOperationFT);
+            let mut inst: *const MiInst = ptr::null();
+            let mut more: u8 = 0;
+            let mut res: MiResult = 1;
+            let mut errmsg: PCWSTR = PCWSTR::null();
+            let mut details: *const MiInst = ptr::null();
+            let hr = (opft.get_instance)(&mut op, &mut inst, &mut more, &mut res, &mut errmsg, &mut details);
+            if trace && (hr != MI_RESULT_OK || res != MI_RESULT_OK) {
+                trace_now(&format!("  invoke id={id:#x} get_instance hr={hr:#x} result={res:#x}"));
+            }
+            if hr == MI_RESULT_OK && res == MI_RESULT_OK && !inst.is_null() {
+                let outft = &*(*inst).ft;
+                let mut value = MiValue::zeroed();
+                let mut ty: MiType = 0;
+                let hr = (outft.get_element)(inst, w!("value"), &mut value, &mut ty, ptr::null_mut(), ptr::null_mut());
+                if hr == MI_RESULT_OK && ty == MI_UINT32 {
+                    out = Some(value.uint32 as i32);
+                } else if trace {
+                    trace_now(&format!("  inst GetElement(value) hr={hr:#x} type={ty}"));
+                }
+            }
+            let _ = (opft.close)(&mut op);
+        } else if trace {
+            trace_now("  invoke returned null op.ft");
+        }
+
+        delete_instance(params);
+        out
     }
 }
 
-use windows::core::PCWSTR;
-const PCWSTR_NULL: PCWSTR = PCWSTR::null();
+unsafe fn delete_instance(inst: *mut MiInst) {
+    if inst.is_null() || (*inst).ft.is_null() {
+        return;
+    }
+    // MI_InstanceFT index 2 is Delete - same table, second view.
+    let dt = &*((*inst).ft as *const MiInstanceDeleteFT);
+    let _ = (dt.delete)(inst);
+}
+
+fn trace_now(msg: &str) {
+    // console-mode trace for per-feature steps (Sensors may not exist here)
+    if let Some(dir) = appdata_dir() {
+        let path = dir.join("sensors-trace.txt");
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            use std::io::Write;
+            let _ = writeln!(f, "{msg}");
+        }
+    }
+}
 
 /// The app's data dir; also where console mode leaves its findings.
 fn appdata_dir() -> Option<std::path::PathBuf> {
@@ -400,4 +564,3 @@ mod tests {
         assert!(!fan_ok(20000));
     }
 }
-

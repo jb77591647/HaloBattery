@@ -7,8 +7,9 @@
 # prompt at logon.
 #
 # What this script does:
-#   1. Probe the WbemLocator COM class and run --sensors verification
-#      (CPU/GPU temp + fan RPM, plus a per-step HRESULT trace)
+#   1. Probe the Legion WMI method via Invoke-CimMethod (the same mi.dll
+#      channel the app uses - no COM CLSID dependency) and run --sensors
+#      verification (CPU/GPU temp + fan RPM, plus a per-step trace)
 #   2. Stop any running halo-battery process
 #   3. Remove the HKCU Run auto-start entry (avoid a non-elevated instance
 #      grabbing the single-instance mutex at logon)
@@ -35,19 +36,13 @@ if (-not $isAdmin) {
 
 $user = "$env:USERDOMAIN\$env:USERNAME"
 
-Write-Host "=== 1a. Probe WbemLocator COM class (CLSID registration check) ==="
-$clsid = [Guid]"4590F811-1D3B-11D2-895B-00C04FB984FB"
-$type = [Type]::GetTypeFromCLSID($clsid)
-if ($null -eq $type) {
-    Write-Host "PROBE: CLSID not registered (GetTypeFromCLSID returned null)"
-} else {
-    try {
-        $obj = [Activator]::CreateInstance($type)
-        Write-Host "PROBE: CLSID OK - WbemLocator created"
-        [System.Runtime.InteropServices.Marshal]::ReleaseComObject($obj) | Out-Null
-    } catch {
-        Write-Host ("PROBE: CLSID create FAILED: " + $_.Exception.Message)
-    }
+Write-Host "=== 1a. Probe via Invoke-CimMethod (same mi.dll channel as the app) ==="
+try {
+    $r = Invoke-CimMethod -Namespace "root\WMI" -ClassName LENOVO_OTHER_METHOD -MethodName GetFeatureValue -Arguments @{IDs = [uint32]0x05040000} -ErrorAction Stop
+    Write-Host ("PROBE: OK - CPU temp raw value = " + $r.value)
+} catch {
+    Write-Host ("PROBE: FAILED: " + $_.Exception.Message)
+    Write-Host "  (unelevated would be denied; a failure here in ADMIN PS means the Legion ACPI surface is absent)"
 }
 
 Write-Host "=== 1b. Verify WMI channel (--sensors) ==="
