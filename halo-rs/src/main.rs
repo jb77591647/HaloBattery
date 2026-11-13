@@ -488,13 +488,18 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
                     hot_cpu.set_threshold(cpu_at);
                     hot_gpu.set_threshold(gpu_at);
                     let now = Instant::now();
+                    // one card per poll, however many sensors went over
+                    let mut warns: Vec<Warning> = Vec::new();
                     let fire = hot_cpu.update(cpu_t, now);
                     if let Some(t) = cpu_t {
-                        dispatch_temp("CPU", fire, t, cpu_at, cpu_fan, &warn_weak);
+                        dispatch_temp("CPU", fire, t, cpu_at, cpu_fan, &mut warns);
                     }
                     let fire = hot_gpu.update(gpu_t, now);
                     if let Some(t) = gpu_t {
-                        dispatch_temp("GPU", fire, t, gpu_at, gpu_fan, &warn_weak);
+                        dispatch_temp("GPU", fire, t, gpu_at, gpu_fan, &mut warns);
+                    }
+                    if !warns.is_empty() {
+                        show_warn(&warns, &warn_weak);
                     }
                 }
                 // online first, charging next, then by name
@@ -1076,18 +1081,28 @@ thread_local! {
     static WARN_HIDE: RefCell<Option<Timer>> = const { RefCell::new(None) };
 }
 
-/// Fire whichever channels `thermal::Alert` says are due for one sensor.
+/// One sensor currently over its threshold, as gathered from a single poll.
+struct Warning {
+    label: &'static str,
+    temp: i32,
+    threshold: u8,
+    fan: u32,
+}
+
+/// Fire whichever channel `thermal::Alert` says is due for one sensor.
 ///
 /// `toast` goes to a short-lived thread: the first call does RoInitialize and
 /// a COM lookup, and the poller's cadence should not wobble because a banner
-/// had to be rendered. `warn` has to hop to the UI thread anyway.
+/// had to be rendered. `warn` is only collected - CPU and GPU both going over
+/// on the same poll must share one card, otherwise the second one overwrites
+/// the first and the user never learns about the CPU at all.
 fn dispatch_temp(
     label: &'static str,
     fire: thermal::Fire,
     temp: i32,
     threshold: u8,
     fan: u32,
-    warn_weak: &slint::Weak<TempWarn>,
+    warns: &mut Vec<Warning>,
 ) {
     if fire.toast {
         let _ = std::thread::Builder::new().name("temp-toast".into()).spawn(move || {
@@ -1095,29 +1110,59 @@ fn dispatch_temp(
         });
     }
     if fire.warn {
-        let weak = warn_weak.clone();
-        let head = format!("{label} 温度过高");
-        let body = format!("当前 {temp}°C · 阈值 {threshold}°C");
-        let note = if fan > 0 {
-            format!("风扇 {fan} RPM · 每 10 秒提醒，点此关闭")
-        } else {
-            "每 10 秒提醒，点此关闭".to_string()
-        };
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(ui) = weak.upgrade() {
-                ui.set_head(head.into());
-                ui.set_body(body.into());
-                ui.set_note(note.into());
-                show_warn(&ui);
-            }
-        });
+        warns.push(Warning { label, temp, threshold, fan });
     }
 }
 
-fn show_warn(ui: &TempWarn) {
-    place_warn(ui);
-    ui.show().ok();
-    arm_warn_hide(ui.as_weak());
+/// Show one card for everything that went over this poll.
+fn show_warn(warns: &[Warning], warn_weak: &slint::Weak<TempWarn>) {
+    if warns.is_empty() {
+        return;
+    }
+    let (head, body, note) = warn_text(warns);
+    let weak = warn_weak.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(ui) = weak.upgrade() {
+            ui.set_head(head.into());
+            ui.set_body(body.into());
+            ui.set_note(note.into());
+            place_warn(&ui);
+            ui.show().ok();
+            arm_warn_hide(ui.as_weak());
+        }
+    });
+}
+
+/// Card wording. Split out from `show_warn` so the "both sensors at once"
+/// case is testable without a window.
+fn warn_text(warns: &[Warning]) -> (String, String, String) {
+    let first = &warns[0];
+    let head = if warns.len() == 1 {
+        format!("{} 温度过高", first.label)
+    } else {
+        let labels: Vec<&str> = warns.iter().map(|w| w.label).collect();
+        format!("{} 温度过高", labels.join(" / "))
+    };
+    let body = if warns.len() == 1 {
+        format!("当前 {}°C · 阈值 {}°C", first.temp, first.threshold)
+    } else {
+        warns
+            .iter()
+            .map(|w| format!("{} {}°C / 档 {}°C", w.label, w.temp, w.threshold))
+            .collect::<Vec<_>>()
+            .join("   ")
+    };
+    let fans: Vec<String> = warns
+        .iter()
+        .filter(|w| w.fan > 0)
+        .map(|w| format!("{} {} RPM", w.label, w.fan))
+        .collect();
+    let note = if fans.is_empty() {
+        "每 10 秒提醒一次，点此关闭".to_string()
+    } else {
+        format!("{} · 每 10 秒提醒，点此关闭", fans.join("，"))
+    };
+    (head, body, note)
 }
 
 /// Bottom-right of the work area. SPI_GETWORKAREA already excludes the
@@ -1414,5 +1459,38 @@ mod tests {
         store.renames.insert("a".into(), "我的鼠标".into());
         let list = vec![dev("a", "ATK 无线鼠标", 60)];
         assert!(tray_tip(&list, &store).contains("我的鼠标 60%"));
+    }
+
+    #[test]
+    fn warn_card_single_sensor() {
+        let (head, body, note) = warn_text(&[Warning {
+            label: "CPU",
+            temp: 93,
+            threshold: 90,
+            fan: 3100,
+        }]);
+        assert_eq!(head, "CPU 温度过高");
+        assert_eq!(body, "当前 93°C · 阈值 90°C");
+        assert!(note.starts_with("CPU 3100 RPM"), "{note}");
+        assert!(note.contains("点此关闭"));
+    }
+
+    #[test]
+    fn warn_card_fans_unknown() {
+        let (_, _, note) = warn_text(&[Warning { label: "GPU", temp: 86, threshold: 85, fan: 0 }]);
+        assert_eq!(note, "每 10 秒提醒一次，点此关闭");
+    }
+
+    #[test]
+    fn warn_card_merges_cpu_and_gpu() {
+        // both going over on the same poll share one card instead of the
+        // second overwriting the first
+        let (head, body, note) = warn_text(&[
+            Warning { label: "CPU", temp: 95, threshold: 90, fan: 4200 },
+            Warning { label: "GPU", temp: 88, threshold: 85, fan: 3900 },
+        ]);
+        assert_eq!(head, "CPU / GPU 温度过高");
+        assert_eq!(body, "CPU 95°C / 档 90°C   GPU 88°C / 档 85°C");
+        assert_eq!(note, "CPU 4200 RPM，GPU 3900 RPM · 每 10 秒提醒，点此关闭");
     }
 }
