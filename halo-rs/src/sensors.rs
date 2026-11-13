@@ -26,8 +26,8 @@
 use windows::core::{w, BSTR, GUID};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoInitializeSecurity, CoSetProxyBlanket, CLSCTX_ALL,
-    COINIT_MULTITHREADED, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL, RPC_C_AUTHN_LEVEL_DEFAULT,
-    RPC_C_IMP_LEVEL_IMPERSONATE,
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL,
+    RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_IMP_LEVEL_IMPERSONATE,
 };
 use windows::Win32::System::Rpc::{RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE};
 use windows::Win32::System::Variant::{
@@ -132,6 +132,15 @@ impl Sensors {
         }
     }
 
+    /// HRESULT as `0x........` for the trace; two's-complement hex prints the
+    /// classic 8-digit code (e.g. 0x80040154 REGDB_E_CLASSNOTREG).
+    fn hr(r: &windows::core::Result<()>) -> String {
+        match r {
+            Ok(()) => "ok".to_string(),
+            Err(e) => format!("hr={:#x}", e.code().0),
+        }
+    }
+
     /// Opens the WMI session once; a failed open is retried every poll so a
     /// later-elevated run picks the sensors up without a restart.
     fn connect(&mut self) -> bool {
@@ -143,12 +152,12 @@ impl Sensors {
             // Apartment init on the poller thread. Another component may have
             // already chosen a model or security level - both are fine to
             // ignore, WMI only needs *a* MTA.
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            self.trace_step("02 CoInitializeEx done");
+            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+            self.trace_step(&format!("02 CoInitializeEx hr={:#x}", hr.0));
             static SECURITY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !SECURITY.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 // Process-wide, first caller wins; failures are non-fatal.
-                let _ = CoInitializeSecurity(
+                let sec = CoInitializeSecurity(
                     None,
                     -1,
                     None,
@@ -159,18 +168,45 @@ impl Sensors {
                     EOAC_NONE,
                     None,
                 );
+                self.trace_step(&format!("03 CoInitializeSecurity {}", Self::hr(&sec)));
             }
-            self.trace_step("03 CoInitializeSecurity done");
-            let Ok(locator) = CoCreateInstance::<Option<&windows::core::IUnknown>, IWbemLocator>(
+            let res = CoCreateInstance::<Option<&windows::core::IUnknown>, IWbemLocator>(
                 &CLSID_WBEM_LOCATOR,
                 None,
                 CLSCTX_ALL,
-            ) else {
-                self.trace_step("04 CoCreateInstance FAILED");
-                return false;
+            );
+            let locator = match res {
+                Ok(l) => {
+                    self.trace_step("04 CoCreateInstance done (CLSCTX_ALL)");
+                    l
+                }
+                Err(e) => {
+                    self.trace_step(&format!(
+                        "04 CoCreateInstance FAILED hr={:#x} (CLSCTX_ALL)",
+                        e.code().0
+                    ));
+                    // One retry scoped to in-proc servers: some hardened setups
+                    // reject the broad activation context outright.
+                    match CoCreateInstance::<Option<&windows::core::IUnknown>, IWbemLocator>(
+                        &CLSID_WBEM_LOCATOR,
+                        None,
+                        CLSCTX_INPROC_SERVER,
+                    ) {
+                        Ok(l) => {
+                            self.trace_step("04 CoCreateInstance done (retry INPROC_SERVER)");
+                            l
+                        }
+                        Err(e2) => {
+                            self.trace_step(&format!(
+                                "04 CoCreateInstance FAILED hr={:#x} (retry INPROC_SERVER)",
+                                e2.code().0
+                            ));
+                            return false;
+                        }
+                    }
+                }
             };
-            self.trace_step("04 CoCreateInstance done");
-            let Ok(services) = locator.ConnectServer(
+            let res = locator.ConnectServer(
                 &BSTR::from("ROOT\\WMI"),
                 &BSTR::default(),
                 &BSTR::default(),
@@ -178,8 +214,11 @@ impl Sensors {
                 0,
                 &BSTR::default(),
                 None::<&IWbemContext>,
-            ) else {
-                self.trace_step("05 ConnectServer FAILED (denied or not a Legion)");
+            );
+            let Ok(services) = res.map_err(|e| {
+                self.trace_step(&format!("05 ConnectServer FAILED hr={:#x}", e.code().0));
+                e
+            }) else {
                 return false;
             };
             self.trace_step("05 ConnectServer done");
@@ -195,13 +234,16 @@ impl Sensors {
             );
             // Find the singleton instance path. Non-elevated enumeration is
             // denied outright, which lands in the same "no sensors" bucket.
-            let Ok(enum_) = services.ExecQuery(
+            let res = services.ExecQuery(
                 &BSTR::from("WQL"),
                 &BSTR::from("SELECT * FROM LENOVO_OTHER_METHOD"),
                 WBEM_FLAG_FORWARD_ONLY,
                 None::<&IWbemContext>,
-            ) else {
-                self.trace_step("06 ExecQuery FAILED");
+            );
+            let Ok(enum_) = res.map_err(|e| {
+                self.trace_step(&format!("06 ExecQuery FAILED hr={:#x}", e.code().0));
+                e
+            }) else {
                 return false;
             };
             self.trace_step("06 ExecQuery done");
