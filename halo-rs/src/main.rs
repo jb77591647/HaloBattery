@@ -87,7 +87,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// Poll cadence floor; the configured interval comes from settings.
 const POLL_MIN: Duration = Duration::from_millis(1000);
-const VERSION: &str = "0.15.2";
+const VERSION: &str = "0.15.3";
 /// How long the floating over-temperature warning stays on screen per firing.
 const WARN_VISIBLE: Duration = Duration::from_secs(5);
 
@@ -790,7 +790,7 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
         let weak = settings_ui.as_weak();
         let wake = wake.clone();
         settings_ui.on_set_interval(move |secs| {
-            let secs = secs.clamp(2, 3600) as u64;
+            let secs = settings::interval_from_ui(secs);
             let mut c = lock(&cfg);
             let mut s = c.settings;
             s.interval_secs = secs;

@@ -20,6 +20,15 @@ use std::path::PathBuf;
 
 /// Poll intervals offered in the settings window, seconds.
 pub const INTERVAL_CHOICES: [u64; 4] = [1, 2, 5, 10];
+
+/// Settings 页回调送进来的秒数。
+///
+/// 这里只挡住 0 和离谱的大值；**档位合法性由 [`sanitize`] 负责**。
+/// 别在这里写死下限：v0.14.1 把最小档从 2 秒改成 1 秒时，UI 和常量都改了，
+/// 却漏了回调里那句 `clamp(2, 3600)` —— 点"1 秒"会被压回 2，看起来像按钮坏了。
+pub fn interval_from_ui(secs: i32) -> u64 {
+    secs.clamp(1, 3600) as u64
+}
 /// Low-battery thresholds offered, percent.
 pub const THRESHOLD_CHOICES: [u8; 3] = [15, 20, 30];
 /// Temperature alert thresholds offered, °C.
@@ -159,6 +168,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    // 回归：v0.14.1 把最小档从 2 秒改成 1 秒，UI 与常量都改了，回调里那句
+    // `clamp(2, 3600)` 却留着 —— 点"1 秒"永远被压回 2，看起来像按钮坏了。
+    #[test]
+    fn interval_one_survives_the_ui_callback() {
+        assert_eq!(interval_from_ui(1), 1);
+        assert_eq!(interval_from_ui(2), 2);
+        assert_eq!(interval_from_ui(0), 1, "0 和负数回到最小档，不是 2");
+    }
+
+    #[test]
+    fn interval_one_round_trips_through_the_store() {
+        let dir = temp_dir("one");
+        let path = dir.join("settings.txt");
+        {
+            let mut s = Store::read(Some(path.clone()));
+            let mut v = s.settings;
+            v.interval_secs = 1;
+            s.set(v);
+        }
+        let s = Store::read(Some(path));
+        assert_eq!(s.settings.interval_secs, 1, "1 秒是合法档位，不能被洗成别的值");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

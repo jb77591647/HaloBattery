@@ -1398,7 +1398,7 @@ dependencies = [
 
 [[package]]
 name = "halo-battery"
-version = "0.15.2"
+version = "0.15.3"
 dependencies = [
  "raw-window-handle",
  "slint",
