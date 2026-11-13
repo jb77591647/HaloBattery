@@ -34,6 +34,7 @@ mod pulsar;
 mod razer;
 mod sensors;
 mod settings;
+mod startlog;
 mod steelseries;
 mod store;
 mod thermal;
@@ -85,7 +86,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// Poll cadence floor; the configured interval comes from settings.
 const POLL_MIN: Duration = Duration::from_millis(1000);
-const VERSION: &str = "0.15.0";
+const VERSION: &str = "0.15.1";
 /// How long the floating over-temperature warning stays on screen per firing.
 const WARN_VISIBLE: Duration = Duration::from_secs(5);
 
@@ -118,11 +119,17 @@ fn all_providers() -> Vec<Box<dyn Provider>> {
 }
 
 fn main() {
+    startlog::install_panic_hook();
     // Fluent sizes are in device-independent pixels; without per-monitor v2 the
     // compositor would bitmap-stretch the whole flyout on a scaled display.
     // Fails with access-denied when a manifest already set it; harmless either way.
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let args: Vec<String> = std::env::args().collect();
+    startlog::note(format!(
+        "start v{VERSION} elevated={} args={:?}",
+        startlog::is_elevated(),
+        &args[1..]
+    ));
     if args.iter().any(|a| a == "--scan") {
         scan();
         return;
@@ -161,8 +168,11 @@ fn main() {
     }
     let preview = args.iter().any(|a| a == "--preview");
     if let Err(e) = run(preview) {
+        // GUI 子系统没有 stderr，这行以前等于写进虚空。
+        startlog::note(format!("fatal: {e}"));
         eprintln!("HaloBattery: {e}");
     }
+    startlog::note("exit cleanly");
 }
 
 fn about_only() {
@@ -394,21 +404,60 @@ fn supported_preview() {
     slint::run_event_loop().ok();
 }
 
+/// 创建一个窗口，失败时先把名字写进启动日志再往上抛 —— GUI 子系统里没有
+/// stderr，静默退出事后根本查不出来。
+macro_rules! open_window {
+    ($name:literal, $ctor:expr) => {
+        match $ctor {
+            Ok(w) => w,
+            Err(e) => {
+                startlog::note(format!("window '{}' failed: {e}", $name));
+                return Err(e);
+            }
+        }
+    };
+}
+
+/// 登录触发时 explorer 的 taskbar 可能还没建好，此时 Shell_NotifyIcon 会
+/// 静默失败、托盘图标永远不出现。等它一下（最多 30 秒）。
+fn wait_for_shell_tray() {
+    let started = Instant::now();
+    loop {
+        if let Ok(h) = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) } {
+            if !h.is_invalid() {
+                break;
+            }
+        }
+        if started.elapsed() >= Duration::from_secs(30) {
+            startlog::note("shell tray window still missing after 30 s, continuing anyway");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let waited = started.elapsed().as_millis();
+    if waited > 500 {
+        startlog::note(format!("waited {waited} ms for the shell tray"));
+    }
+}
+
 fn run(preview: bool) -> Result<(), slint::PlatformError> {
     // one tray icon, one poller
     unsafe {
         let _ = CreateMutexW(None, true, w!("HaloBatteryRustSingleInstance"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
+            startlog::note("single-instance: another copy already holds the mutex, exiting");
             return Ok(());
         }
     }
 
-    let flyout = Flyout::new()?;
-    let about = About::new()?;
-    let settings_ui = SettingsPage::new()?;
-    let supported = SupportedDevices::new()?;
-    let warn_ui = TempWarn::new()?;
-    let tray = Tray::new()?;
+    let flyout = open_window!("Flyout", Flyout::new());
+    let about = open_window!("About", About::new());
+    let settings_ui = open_window!("SettingsPage", SettingsPage::new());
+    let supported = open_window!("SupportedDevices", SupportedDevices::new());
+    let warn_ui = open_window!("TempWarn", TempWarn::new());
+    wait_for_shell_tray();
+    let tray = open_window!("Tray", Tray::new());
+    startlog::note("windows created");
     about.set_version(VERSION.into());
 
     // ---- 支持的设备窗口：静态目录，启动时填一次
@@ -978,7 +1027,30 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
     }
 
     let _ = hidden;
-    tray.show()?;
+    // 托盘图标是 shell 的资产：taskbar 没建好时 Shell_NotifyIcon 会失败，
+    // 而"刚登录的几秒"正好是这种状态 —— 以前这一下 `?` 直接把进程送走，
+    // 计划任务却记一个成功的 0。这里重试，失败也留痕。
+    let mut shown = false;
+    for attempt in 0..30u32 {
+        match tray.show() {
+            Ok(()) => {
+                if attempt > 0 {
+                    startlog::note(format!("tray icon shown after {attempt} retries"));
+                }
+                shown = true;
+                break;
+            }
+            Err(e) => {
+                if attempt == 0 {
+                    startlog::note(format!("tray show failed: {e} - retrying"));
+                }
+                std::thread::sleep(Duration::from_millis(1000));
+            }
+        }
+    }
+    if !shown {
+        startlog::note("tray icon could not be shown at all; running without it");
+    }
     // The HWND only exists once the window has been shown: show it off screen
     // for one frame so the tool-window style and rounded corners can be applied.
     flyout.window().set_position(slint::PhysicalPosition::new(-20000, -20000));

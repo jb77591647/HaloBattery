@@ -100,14 +100,23 @@ Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" 
 
 Write-Host "=== 3. Register scheduled task HaloBattery (logon trigger, highest) ==="
 $action = New-ScheduledTaskAction -Execute $exe
-$trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+# No -User here on purpose: a UserId on the logon trigger only matches that exact
+# account string, and it silently fails for other logon types (RDP vs console vs
+# autologon). A bare logon trigger fires for any interactive logon, which is what
+# we want on a single-user machine.
+$trigger = New-ScheduledTaskTrigger -AtLogOn
 $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
-$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit 0
+# StartWhenAvailable: if the logon event was missed (machine busy, task service
+# still starting), run as soon as possible instead of waiting for the next logon.
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit 0 -StartWhenAvailable
 Register-ScheduledTask -TaskName "HaloBattery" -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
 if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne $null) {
     Write-Host "ERROR: Register-ScheduledTask failed, exit code $LASTEXITCODE"
     exit 1
 }
+$reg = Get-ScheduledTask -TaskName "HaloBattery"
+$trg = $reg.Triggers | Select-Object -First 1
+Write-Host ("registered: state=" + $reg.State + " trigger-user='" + $trg.UserId + "' runlevel=" + $reg.Principal.RunLevel)
 
 Write-Host "=== 4. Start via scheduled task ==="
 Start-ScheduledTask -TaskName "HaloBattery"
@@ -129,4 +138,13 @@ if ($p.Count -gt 0) {
     $info = Get-ScheduledTaskInfo -TaskName "HaloBattery"
     Write-Host "WARN: process not started. LastTaskResult=" $info.LastTaskResult
     Write-Host "Retry with: Start-ScheduledTask -TaskName HaloBattery"
+}
+
+Write-Host "=== 5. Startup log (newest first) ==="
+$log = Join-Path $env:APPDATA "HaloBattery\startup.log"
+if (Test-Path $log) {
+    Get-Content $log -Tail 12
+    Write-Host ("(full log: " + $log + ")")
+} else {
+    Write-Host "WARN: no startup log yet - this build predates v0.15.1"
 }
