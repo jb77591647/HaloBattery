@@ -189,6 +189,17 @@ type MiAddElement = unsafe extern "system" fn(
     MiType,           // type
     u32,              // flags
 ) -> MiResult;
+type MiClone = unsafe extern "system" fn(
+    *const MiInst,      // self
+    *mut *mut MiInst,   // clone out (caller-owned)
+) -> MiResult;
+
+/// The clone entry sits at index 0 of MI_InstanceFT - a second view onto the
+/// same table keeps the access type-safe.
+#[repr(C)]
+struct MiInstanceCloneFT {
+    clone: MiClone,
+}
 type MiGetElement = unsafe extern "system" fn(
     *const MiInst,    // self
     PCWSTR,           // name
@@ -405,12 +416,23 @@ impl Sensors {
                 let mut errmsg: PCWSTR = PCWSTR::null();
                 let mut details: *const MiInst = ptr::null();
                 let hr = (opft.get_instance)(&mut eop, &mut inst, &mut more, &mut res, &mut errmsg, &mut details);
-                let _ = (opft.close)(&mut eop);
                 if hr == MI_RESULT_OK && res == MI_RESULT_OK && !inst.is_null() {
-                    target = inst as *mut MiInst;
+                    // The returned instance is owned by the operation and is
+                    // freed by MI_Operation_Close - clone it before closing
+                    // (a raw kept pointer here was a use-after-free that took
+                    // the whole process down on the first poll).
+                    let clft = &*((*inst).ft as *const MiInstanceCloneFT);
+                    let mut owned: *mut MiInst = ptr::null_mut();
+                    let chr = (clft.clone)(inst, &mut owned);
+                    if chr == MI_RESULT_OK && !owned.is_null() {
+                        target = owned;
+                    } else {
+                        self.trace_step(&format!("07 MI_Instance_Clone FAILED hr={chr:#x}"));
+                    }
                 } else {
                     self.trace_step(&format!("07 enumerate hr={hr:#x} result={res:#x} (denied when unelevated)"));
                 }
+                let _ = (opft.close)(&mut eop);
             } else {
                 self.trace_step("07 enumerate returned null op.ft");
             }
