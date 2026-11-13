@@ -32,6 +32,7 @@ mod playstation;
 mod provider;
 mod pulsar;
 mod razer;
+mod sensors;
 mod settings;
 mod steelseries;
 mod store;
@@ -80,7 +81,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// Poll cadence floor; the configured interval comes from settings.
 const POLL_MIN: Duration = Duration::from_millis(2000);
-const VERSION: &str = "0.13.7";
+const VERSION: &str = "0.13.8";
 
 /// Every vendor protocol the app knows, in poll order. Adding one is a line
 /// here plus a module - nothing else in the app has to change.
@@ -146,6 +147,10 @@ fn main() {
     }
     if args.iter().any(|a| a == "--icon-dump") {
         icon_dump();
+        return;
+    }
+    if args.iter().any(|a| a == "--sensors") {
+        sensors::console_print();
         return;
     }
     let preview = args.iter().any(|a| a == "--preview");
@@ -253,6 +258,7 @@ fn row_for(name: &str, kind: &str, detail: &str, level: i32, charging: bool, sta
         stale,
         approx: "".into(),
         remain: "".into(),
+        temp: false,
     }
 }
 
@@ -408,10 +414,17 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
         let store = store.clone();
         let cfg = cfg.clone();
         std::thread::spawn(move || {
+            // Legion CPU/GPU sensors live here for good: the COM apartment and
+            // IWbemServices are thread-bound, and this thread is dedicated -
+            // a thread_local keeps the non-Send COM pointers off the closure.
+            thread_local! {
+                static SENSORS: RefCell<Option<sensors::Sensors>> = RefCell::new(None);
+            }
             let mut providers = all_providers();
             let mut last: Vec<Device> = Vec::new();
             let mut last_count = 0usize;
             let mut last_icon: Option<(u8, bool)> = None;
+            let mut last_sens: sensors::Snap = None;
             // device keys that already fired a low-battery toast; cleared by
             // charging or by climbing back above threshold + hysteresis
             let mut alerted: HashMap<String, bool> = HashMap::new();
@@ -424,6 +437,14 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
                 for p in providers.iter_mut() {
                     list.extend(p.poll());
                 }
+                // Legion sensors: None means unavailable (unelevated or not a
+                // Legion) and no rows appear; reading happens off the UI thread.
+                let sens_pair: sensors::Pair = SENSORS.with(|s| {
+                    let mut slot = s.borrow_mut();
+                    let sensors = slot.get_or_insert_with(sensors::Sensors::new);
+                    sensors.poll()
+                });
+                let sens = sensors::snap(&sens_pair);
                 // online first, charging next, then by name
                 list.sort_by(|a, b| {
                     b.online
@@ -460,9 +481,10 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
                     alerted.clear();
                 }
 
-                let changed = !devices::same(&list, &last);
+                let changed = !devices::same(&list, &last) || sens != last_sens;
                 if changed {
                     last = list.clone();
+                    last_sens = sens;
                     *lock(&devices_now) = list.clone();
                     // Plain data only: ModelRc is not Send, so the ViewModel
                     // rows are assembled inside the event-loop closure.
@@ -480,7 +502,13 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
                             .collect();
                         (rows, tray_tip(&list, &store))
                     };
-                    let count = rows_src.len();
+                    let battery_count = rows_src.len() as i32;
+                    // temperature rows ride along as ViewModel-ready data
+                    let sensor_rows: Vec<DeviceRow> = match &sens_pair {
+                        Some((cpu, gpu)) => vec![sensor_row(*cpu), sensor_row(*gpu)],
+                        None => Vec::new(),
+                    };
+                    let count = rows_src.len() + sensor_rows.len();
                     let stamp = clock();
                     // A row count change means a height change, and a taller
                     // flyout can reach past the screen edge where it was placed.
@@ -517,12 +545,14 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
                     let tray_weak = tray_weak.clone();
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(ui) = weak.upgrade() {
-                            let rows: Vec<DeviceRow> = rows_src
+                            let mut rows: Vec<DeviceRow> = rows_src
                                 .iter()
                                 .map(|(d, name, remain)| row_vm(d, name, remain))
                                 .collect();
+                            rows.extend(sensor_rows);
                             let model = ModelRc::new(VecModel::from(rows));
                             ui.set_devices(model);
+                            ui.set_battery_count(battery_count);
                             ui.set_updated(stamp.into());
                             ui.set_busy(false);
                             fit(&ui, count);
@@ -849,6 +879,31 @@ fn run(preview: bool) -> Result<(), slint::PlatformError> {
     slint::run_event_loop()
 }
 
+/// A Legion sensor card: big number is °C on the temperature ramp, detail
+/// line carries the fan. Not renamable, not in the tray tooltip, no battery
+/// history - sensors and batteries just share the flyout's visual language.
+fn sensor_row(s: sensors::Sensor) -> DeviceRow {
+    let (level, stale, detail) = match s.reading {
+        Some((t, f)) => {
+            let detail = if f > 0 { format!("风扇 {} RPM", f) } else { "风扇 --".to_string() };
+            (t as i32, false, detail)
+        }
+        None => (0, true, "传感器读数无效".to_string()),
+    };
+    DeviceRow {
+        key: s.key.into(),
+        name: s.name.into(),
+        kind: "other".into(),
+        detail: detail.into(),
+        level,
+        charging: false,
+        stale,
+        approx: String::new().into(),
+        remain: String::new().into(),
+        temp: true,
+    }
+}
+
 fn row_vm(d: &Device, name: &str, remain: &str) -> DeviceRow {
     let bus = match d.source {
         Source::Bluetooth => "蓝牙",
@@ -884,6 +939,7 @@ fn row_vm(d: &Device, name: &str, remain: &str) -> DeviceRow {
         stale: d.stale,
         approx: d.approx.clone().into(),
         remain: remain.to_owned().into(),
+        temp: false,
     }
 }
 

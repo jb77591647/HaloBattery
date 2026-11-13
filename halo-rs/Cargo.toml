@@ -1,6 +1,6 @@
 [package]
 name = "halo-battery"
-version = "0.13.7"
+version = "0.13.8"
 edition = "2021"
 build = "build.rs"
 
@@ -30,6 +30,11 @@ windows = { version = "0.62", features = [
     "Win32_Security",
     "Win32_System_Registry",
     "Win32_System_LibraryLoader",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+    "Win32_System_Wmi",
+    "Win32_System_Rpc",
     "Win32_UI_Input_XboxController",
     "Gaming_Input",
     "Foundation",

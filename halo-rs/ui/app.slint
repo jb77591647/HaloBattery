@@ -26,15 +26,21 @@ export struct DeviceRow {
     /// "剩约 2 小时 08 分", estimated from the drain slope; empty when the
     /// history says nothing useful. Appended to the detail line.
     remain: string,
+    /// A Legion sensor row: `level` is °C, colored on a temperature ramp
+    /// (green <60, yellow 60-79, red >=80) instead of the battery tiers,
+    /// and the row cannot be renamed.
+    temp: bool,
 }
 
 component BatteryBar inherits Rectangle {
     in property <int> level: 0;
     in property <bool> charging: false;
     in property <bool> muted: false;
+    in property <bool> temp: false;
 
     // Same three health tiers as the percentage text: green healthy,
-    // yellow normal, red warning.
+    // yellow normal, red warning. Sensor rows use a temperature ramp:
+    // green cool, yellow hot, red throttling-range.
     height: 4px;
     border-radius: 2px;
     background: #E5E5E5;
@@ -46,8 +52,10 @@ component BatteryBar inherits Rectangle {
         width: parent.width * (root.level / 100.0);
         border-radius: 2px;
         background: root.muted ? #BDBDBD
+            : (root.temp ? (root.level >= 80 ? #C42B1C
+            : (root.level >= 60 ? #E8A33D : #0F7B0F))
             : (root.charging || root.level >= 60 ? #0F7B0F
-            : (root.level <= 20 ? #C42B1C : #E8A33D));
+            : (root.level <= 20 ? #C42B1C : #E8A33D)));
     }
 }
 
@@ -151,9 +159,10 @@ component DeviceCard inherits Rectangle {
     }
 
     // Double-click the name label to rename; the touch layer only covers the
-    // label so clicks elsewhere keep their row-hover behaviour.
+    // label so clicks elsewhere keep their row-hover behaviour. Sensor rows
+    // are fixed names - no rename.
     TouchArea {
-        visible: !editing;
+        visible: !editing && !device.temp;
         x: 38px;
         y: 10px;
         width: parent.width - 38px - 130px;
@@ -172,11 +181,13 @@ component DeviceCard inherits Rectangle {
         y: 3px;
         width: 112px;
         height: 27px;
-        text: has-note ? "—" : (device.approx != "" ? device.approx : "\{device.level}%");
+        text: has-note ? "—" : (device.temp ? "\{device.level}°" : (device.approx != "" ? device.approx : "\{device.level}%"));
         color: has-note ? #7A7A7A
             : (device.stale ? #7A7A7A
+            : (device.temp ? (device.level >= 80 ? #C42B1C
+            : (device.level >= 60 ? #E8A33D : #0F7B0F))
             : (device.charging || device.level >= 60 ? #0F7B0F
-            : (device.level <= 20 ? #C42B1C : #E8A33D)));
+            : (device.level <= 20 ? #C42B1C : #E8A33D))));
         font-size: has-note || device.approx != "" ? 14px : 21px;
         font-weight: has-note || device.approx != "" ? 500 : 700;
         vertical-alignment: center;
@@ -206,6 +217,7 @@ component DeviceCard inherits Rectangle {
         level: device.level;
         charging: device.charging;
         muted: device.stale;
+        temp: device.temp;
     }
 
     // ---- in-place rename -------------------------------------------------------
@@ -257,6 +269,9 @@ component DeviceCard inherits Rectangle {
 
 export component Flyout inherits Window {
     in property <[DeviceRow]> devices;
+    /// Battery device count - sensor rows are appended to `devices` but
+    /// should not inflate the "N 台设备" header.
+    in property <int> battery-count: 0;
     in property <string> updated;
     in property <bool> busy: false;
 
@@ -317,7 +332,7 @@ export component Flyout inherits Window {
             y: 30px;
             width: parent.width - 32px;
             height: 14px;
-            text: root.devices.length == 0 ? "未发现设备" : "\{root.devices.length} 台设备";
+            text: root.battery-count == 0 ? "未发现设备" : "\{root.battery-count} 台设备";
             color: #7A7A7A;
             font-size: 12px;
             vertical-alignment: center;
